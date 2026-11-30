@@ -12,7 +12,7 @@
 # Bumped by hand. ccswitch is copied into ~/.claude by install.sh, so an
 # installed copy cannot be traced back to the checkout it came from -- this is
 # the only way to ask one what it is.
-CCSWITCH_VERSION="1.3.1"
+CCSWITCH_VERSION="1.3.2"
 
 set -uo pipefail
 
@@ -149,6 +149,10 @@ REFRESH_LOCK_WAIT_SECONDS="${CCSWITCH_LOCK_WAIT_SECONDS:-5}"
 # run (network round trips included), and giving up here throws away a login
 # the user just finished. Overridable for the lock tests.
 SNAPSHOT_LOCK_WAIT_SECONDS="${CCSWITCH_SNAPSHOT_LOCK_WAIT_SECONDS:-60}"
+
+# Age after which a refresh lock with no pid file counts as orphaned, as a
+# find -mmin +N value (N whole minutes, rounded up). See acquire_refresh_lock.
+REFRESH_LOCK_ORPHAN_MINUTES=1
 
 # Set from cmd_usage's --refresh flag. Defaulted here because fetch_row_usage
 # reads it and `set -u` turns an unset read into a hard exit -- a trap for any
@@ -1047,14 +1051,25 @@ REFRESH_LOCK_DIR="$ACCOUNTS_DIR/.refresh-lock"
 acquire_refresh_lock() {
   local wait_max="${1:-$REFRESH_LOCK_WAIT_SECONDS}" waited=0 reclaimed=0 holder
   [[ -d "$ACCOUNTS_DIR" ]] || return 1
-  while ! mkdir "$REFRESH_LOCK_DIR" 2>/dev/null; do
+  while :; do
+    # Set the flag the moment mkdir succeeds, so a SIGTERM before the pid
+    # write still lets the trap remove the lock.
+    if mkdir "$REFRESH_LOCK_DIR" 2>/dev/null; then
+      HAVE_REFRESH_LOCK=1
+      break
+    fi
     # Reclaim a lock whose owner is gone. A crash or SIGKILL runs no trap, and
     # a lock nobody holds would otherwise wedge refresh permanently. Reclaimed
     # at most once per call, so a losing race cannot spin here.
+    # A lock with no pid is an owner killed between mkdir and the pid write.
+    # Reclaim it only when old (find -mmin +1 rounds up: over about 2 min),
+    # since a live owner writes its pid right after mkdir.
     if [[ "$reclaimed" == "0" ]]; then
       reclaimed=1
       holder="$(cat "$REFRESH_LOCK_DIR/pid" 2>/dev/null)"
-      if [[ "$holder" =~ ^[0-9]+$ ]] && ! kill -0 "$holder" 2>/dev/null; then
+      if { [[ "$holder" =~ ^[0-9]+$ ]] && ! kill -0 "$holder" 2>/dev/null; } \
+        || { [[ -z "$holder" ]] \
+          && [[ -n "$(find "$REFRESH_LOCK_DIR" -maxdepth 0 -mmin "+$REFRESH_LOCK_ORPHAN_MINUTES" 2>/dev/null)" ]]; }; then
         rm -rf "$REFRESH_LOCK_DIR"
         continue
       fi
@@ -1065,7 +1080,6 @@ acquire_refresh_lock() {
   done
   chmod 700 "$REFRESH_LOCK_DIR" 2>/dev/null
   echo $$ >"$REFRESH_LOCK_DIR/pid" 2>/dev/null
-  HAVE_REFRESH_LOCK=1
   return 0
 }
 
