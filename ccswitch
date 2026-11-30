@@ -150,8 +150,8 @@ REFRESH_LOCK_WAIT_SECONDS="${CCSWITCH_LOCK_WAIT_SECONDS:-5}"
 # the user just finished. Overridable for the lock tests.
 SNAPSHOT_LOCK_WAIT_SECONDS="${CCSWITCH_SNAPSHOT_LOCK_WAIT_SECONDS:-60}"
 
-# Age after which a refresh lock with no pid file counts as orphaned. See
-# acquire_refresh_lock.
+# Age after which a refresh lock with no pid file counts as orphaned, as a
+# find -mmin +N value (N whole minutes, rounded up). See acquire_refresh_lock.
 REFRESH_LOCK_ORPHAN_MINUTES=1
 
 # Set from cmd_usage's --refresh flag. Defaulted here because fetch_row_usage
@@ -1051,13 +1051,19 @@ REFRESH_LOCK_DIR="$ACCOUNTS_DIR/.refresh-lock"
 acquire_refresh_lock() {
   local wait_max="${1:-$REFRESH_LOCK_WAIT_SECONDS}" waited=0 reclaimed=0 holder
   [[ -d "$ACCOUNTS_DIR" ]] || return 1
-  while ! mkdir "$REFRESH_LOCK_DIR" 2>/dev/null; do
+  while :; do
+    # Set the flag the moment mkdir succeeds, so a SIGTERM before the pid
+    # write still lets the trap remove the lock.
+    if mkdir "$REFRESH_LOCK_DIR" 2>/dev/null; then
+      HAVE_REFRESH_LOCK=1
+      break
+    fi
     # Reclaim a lock whose owner is gone. A crash or SIGKILL runs no trap, and
     # a lock nobody holds would otherwise wedge refresh permanently. Reclaimed
     # at most once per call, so a losing race cannot spin here.
-    # A lock with no pid is an owner killed between mkdir and the pid write
-    # (the trap skips it: HAVE_REFRESH_LOCK is still 0). Reclaim it only when
-    # old, since a live owner writes its pid right after mkdir.
+    # A lock with no pid is an owner killed between mkdir and the pid write.
+    # Reclaim it only when old (find -mmin +1 rounds up: over about 2 min),
+    # since a live owner writes its pid right after mkdir.
     if [[ "$reclaimed" == "0" ]]; then
       reclaimed=1
       holder="$(cat "$REFRESH_LOCK_DIR/pid" 2>/dev/null)"
@@ -1074,7 +1080,6 @@ acquire_refresh_lock() {
   done
   chmod 700 "$REFRESH_LOCK_DIR" 2>/dev/null
   echo $$ >"$REFRESH_LOCK_DIR/pid" 2>/dev/null
-  HAVE_REFRESH_LOCK=1
   return 0
 }
 
