@@ -669,6 +669,30 @@ EOF
   else
     fail "case20c save copies after the lock (exit=$exit20): $OUT"
   fi
+
+  # --- Case 20d: a lock with no pid file. A run killed between mkdir and the
+  # pid write leaves an empty lock. An old one is an orphan and is reclaimed;
+  # a fresh one may be a live run about to write its pid, so it is not.
+  mkdir "$acc20/.refresh-lock"
+  touch -t 202001010000 "$acc20/.refresh-lock"
+  OUT="$(HOME="$home20" CCSWITCH_SNAPSHOT_LOCK_WAIT_SECONDS=1 bash "$TARGET" save keep20 <<<"y" 2>&1)"
+  EXIT_CODE=$?
+  printf '%s\n' "$OUT" >>"$ALL_OUTPUT_LOG"
+  if [[ "$EXIT_CODE" -eq 0 ]] && [[ ! -d "$acc20/.refresh-lock" ]]; then
+    pass "case20d save reclaims an old lock that has no pid file"
+  else
+    fail "case20d old empty lock not reclaimed (exit=$EXIT_CODE): $OUT"
+  fi
+  mkdir "$acc20/.refresh-lock"
+  OUT="$(HOME="$home20" CCSWITCH_SNAPSHOT_LOCK_WAIT_SECONDS=1 bash "$TARGET" save keep20 <<<"y" 2>&1)"
+  EXIT_CODE=$?
+  printf '%s\n' "$OUT" >>"$ALL_OUTPUT_LOG"
+  if [[ "$EXIT_CODE" -ne 0 ]] && printf '%s' "$OUT" | grep -q "another ccswitch" \
+    && [[ -d "$acc20/.refresh-lock" ]]; then
+    pass "case20e save leaves a fresh lock that has no pid file yet"
+  else
+    fail "case20e fresh empty lock was taken (exit=$EXIT_CODE): $OUT"
+  fi
   rm -rf "$home20"
 
   # --- Case 8: security -- no token ever appears in any captured output -----
