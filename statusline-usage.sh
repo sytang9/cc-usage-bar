@@ -151,6 +151,24 @@ dim() {
   tint "$COLOR_DIM" "$1"
 }
 
+# render_window <label_color> <label> <pct> <reset_epoch> -> echoes one usage
+# window. A pct that is not a plain number renders the dim dash, never 0%; the
+# reset countdown is judged on its own.
+render_window() {
+  local label_color="$1" label="$2" pct="$3" reset="$4"
+  local out reset_txt int
+  out="$(tint "$label_color" "$label") "
+  if [[ "$pct" =~ ^-?[0-9]+(\.[0-9]+)?$ ]]; then
+    int="$(round_pct "$pct")"
+    out+="$(render_capsule "$int") $(dim "$(printf '%3d%%' "$int")")"
+  else
+    out+="$(dim "—")"
+  fi
+  reset_txt="$(fmt_reset "$reset")"
+  [[ -n "$reset_txt" ]] && out+=" $(dim "↻ $reset_txt")"
+  printf '%s' "$out"
+}
+
 main() {
   command -v jq >/dev/null 2>&1 || {
     echo "cc-usage-bar: jq not installed"
@@ -221,16 +239,9 @@ main() {
   local row2="" GROUP_SEP
   GROUP_SEP="   $(dim "·")   "
   if [[ "$has_limits" == "1" ]]; then
-    local five_int week_int five_reset_txt week_reset_txt
-    five_int="$(round_pct "$five_hour_pct")"
-    week_int="$(round_pct "$week_pct")"
-    five_reset_txt="$(fmt_reset "$five_hour_reset")"
-    week_reset_txt="$(fmt_reset "$week_reset")"
-    row2+="$(tint "$COLOR_LABEL_5H" "5H") $(render_capsule "$five_int") $(dim "$(printf '%3d%%' "$five_int")")"
-    [[ -n "$five_reset_txt" ]] && row2+=" $(dim "↻ $five_reset_txt")"
+    row2+="$(render_window "$COLOR_LABEL_5H" "5H" "$five_hour_pct" "$five_hour_reset")"
     row2+="$GROUP_SEP"
-    row2+="$(tint "$COLOR_LABEL_WK" "WK") $(render_capsule "$week_int") $(dim "$(printf '%3d%%' "$week_int")")"
-    [[ -n "$week_reset_txt" ]] && row2+=" $(dim "↻ $week_reset_txt")"
+    row2+="$(render_window "$COLOR_LABEL_WK" "WK" "$week_pct" "$week_reset")"
   else
     row2+="$(tint "$COLOR_LABEL_5H" "5H") $(dim "—")"
     row2+="$GROUP_SEP"
