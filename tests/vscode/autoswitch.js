@@ -79,9 +79,18 @@ run(async () => {
             const res = await tryAuto(await win());
             assert.deepStrictEqual(calls(), ['personal']);
             assert.strictEqual(res.to, 'personal');
-            assert.ok(said.some((t) => t.startsWith('Auto-switched Claude Code: work is full, now on personal')), said.join('|'));
+            assert.ok(said.some((t) => t.startsWith('Auto-switched Claude Code: work is full, now on personal (first in switch order: reset soonest)')), said.join('|'));
             assert.ok(Math.abs(JSON.parse(fs.readFileSync(STAMP, 'utf8')).last_switch - Date.now() / 1000) < 5, 'the stamp holds the switch time');
             assert.ok(!fs.existsSync(LOCK), 'the lock is released');
+        });
+
+        await check('auto-switch toast names the switch order (switchOrder mostHeadroom)', async () => {
+            autoReset();
+            cfg.switchOrder = 'mostHeadroom';
+            try {
+                await tryAuto(await win());
+                assert.ok(said.some((t) => t.startsWith('Auto-switched Claude Code: work is full, now on personal (most headroom)')), said.join('|'));
+            } finally { delete cfg.switchOrder; }
         });
 
         await check('auto-switch: the 10-min cooldown holds across windows (stamp file)', async () => {

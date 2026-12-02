@@ -1,8 +1,8 @@
 {
   "name": "claude-usage",
   "displayName": "Claude Usage (ccswitch)",
-  "description": "All your ccswitch accounts in the sidebar: 5h/weekly usage, most headroom, one-click switch, auto-switch",
-  "version": "1.14.0",
+  "description": "All your ccswitch accounts in the sidebar: 5h/weekly usage, the next account to switch to, one-click switch, auto-switch",
+  "version": "1.15.0",
   "publisher": "cc-usage-bar",
   "license": "MIT",
   "repository": "https://github.com/sytang9/cc-usage-bar",
@@ -42,7 +42,7 @@
       },
       {
         "command": "claudeUsage.toggleAutoSwitch",
-        "title": "Claude Usage: Toggle auto-switch to most headroom"
+        "title": "Claude Usage: Toggle auto-switch"
       }
     ],
     "configuration": {
@@ -69,6 +69,19 @@
           "maximum": 100,
           "scope": "machine",
           "markdownDescription": "Eager auto-switch: the percent of the weekly window at which `#claudeUsage.autoSwitch#` switches. 100 = only when that window is full. Set it lower, for example 95, to switch before the limit stops a running task; each account then keeps its last few percent of this window unused. Checked on its own, never mixed with the 5-hour percent. The target account must be under both percents."
+        },
+        "claudeUsage.switchOrder": {
+          "type": "string",
+          "enum": [
+            "resetSoonest",
+            "mostHeadroom"
+          ],
+          "default": "resetSoonest",
+          "enumDescriptions": [
+            "First the account whose weekly window resets soonest, then the one whose 5-hour window resets soonest. Room that a reset would wipe is used first. An account whose window has not started goes last.",
+            "First the account with the lowest load (the higher of its 5-hour and weekly percent). The rule before 1.15.0."
+          ],
+          "markdownDescription": "Which account `#claudeUsage.autoSwitch#` switches to, and which one \"If you run out\" and the status bar name. Auto-switch takes the first account in this order that is under both auto-switch percents."
         },
         "claudeUsage.usageFile": {
           "type": "string",

@@ -277,6 +277,17 @@ usage_body() {
     '{five_hour: {utilization: $five, resets_at: $reset}, seven_day: {utilization: $week, resets_at: $reset}}'
 }
 
+# usage_body_at <five> <week> <5h reset in secs> <weekly reset in secs> -> like
+# usage_body, with its own reset time per window.
+usage_body_at() {
+  local now r5 r7
+  now="$(date +%s)"
+  r5="$(date -u -d "@$(( now + $3 ))" +"%Y-%m-%dT%H:%M:%S.000000+00:00")"
+  r7="$(date -u -d "@$(( now + $4 ))" +"%Y-%m-%dT%H:%M:%S.000000+00:00")"
+  jq -cn --argjson five "$1" --argjson week "$2" --arg r5 "$r5" --arg r7 "$r7" \
+    '{five_hour: {utilization: $five, resets_at: $r5}, seven_day: {utilization: $week, resets_at: $r7}}'
+}
+
 # usage_body_5hnull <five> <week> -> like usage_body but five_hour.resets_at is
 # null, exactly as the real API returns it when 5-hour usage is 0%. The weekly
 # reset stays present. Used to prove such a row still renders (regression: it
@@ -1229,9 +1240,9 @@ main() {
       && printf '%s' "$active_line" | grep -q '\* acct_active' \
       && printf '%s' "$active_line" | grep -q '80%' \
       && printf '%s' "$other_line" | grep -q '20%' \
-      && printf '%s' "$other_line" | grep -q 'most headroom' \
-      && ! printf '%s' "$active_line" | grep -q 'most headroom'; then
-      pass "case1 two accounts render, active marked, most-headroom on lower-5h row"
+      && printf '%s' "$other_line" | grep -q 'resets soonest' \
+      && ! printf '%s' "$active_line" | grep -q 'resets soonest'; then
+      pass "case1 two accounts render, active marked, next marker on lower-5h row (same resets: lower load)"
     else
       fail "case1 (exit=$EXIT_CODE): $OUT"
     fi
@@ -1571,9 +1582,9 @@ main() {
     frline="$(printf '%s' "$OUT" | grep 'acct_free')"
 
     if [[ "$EXIT_CODE" -eq 0 ]] \
-      && printf '%s' "$frline" | grep -q 'most headroom' \
-      && ! printf '%s' "$wmline" | grep -q 'most headroom'; then
-      pass "case11 most-headroom accounts for weekly too (100%-weekly account not flagged)"
+      && printf '%s' "$frline" | grep -q 'resets soonest' \
+      && ! printf '%s' "$wmline" | grep -q 'resets soonest'; then
+      pass "case11 the next marker accounts for weekly too (100%-weekly account not flagged)"
     else
       fail "case11 (exit=$EXIT_CODE): $OUT"
     fi
@@ -1831,6 +1842,85 @@ main() {
     else
       fail "case8 SECURITY LEAK: a secret token appeared in output"
     fi
+  }
+
+  # =========================================================================
+  # Case order: switch order. Default resetSoonest marks the account whose weekly
+  # window resets soonest (B: 70%, 10 h), not the emptiest (A: 40%, 6 days);
+  # a full account that resets sooner still (C) is never marked.
+  # CCSWITCH_SWITCH_ORDER=mostHeadroom marks A, as before.
+  # =========================================================================
+  {
+    local home ctl
+    home="$(new_home)"
+    ctl="$(new_ctl)"
+
+    write_claude_json "$home"
+    write_account_credentials "$home" "acct_a" "REFRESH_A" "TOK_A" "$(future_ms)"
+    write_account_credentials "$home" "acct_b" "REFRESH_B" "TOK_B" "$(future_ms)"
+    write_account_credentials "$home" "acct_c" "REFRESH_C" "TOK_C" "$(future_ms)"
+
+    set_usage_response "$ctl" "TOK_A" 200 "$(usage_body_at 10 40 3600 $(( 6 * 86400 )))"
+    set_usage_response "$ctl" "TOK_B" 200 "$(usage_body_at 20 70 3600 36000)"
+    set_usage_response "$ctl" "TOK_C" 200 "$(usage_body_at 10 100 3600 600)"
+
+    run_cc "$home" "$ctl" "" --no-switch --refresh
+    local d_a d_b d_c
+    d_a="$(printf '%s' "$OUT" | grep 'acct_a')"
+    d_b="$(printf '%s' "$OUT" | grep 'acct_b')"
+    d_c="$(printf '%s' "$OUT" | grep 'acct_c')"
+    local def_out="$OUT"
+
+    OUT="$(CCSWITCH_SWITCH_ORDER=mostHeadroom PATH="$STUB_BIN:$PATH" HOME="$home" CURL_STUB_DIR="$ctl" \
+      CCSWITCH_REFRESH_CMD="$STUB_BIN/refresh-helper" bash "$TARGET" usage --no-switch --refresh 2>&1)"
+    local h_a
+    h_a="$(printf '%s' "$OUT" | grep 'acct_a')"
+
+    if printf '%s' "$d_b" | grep -q '<- resets soonest' \
+      && ! printf '%s' "$d_a" | grep -q '<-' \
+      && ! printf '%s' "$d_c" | grep -q '<-' \
+      && printf '%s' "$h_a" | grep -q '<- most headroom' \
+      && [[ "$(printf '%s' "$OUT" | grep -c '<-')" == 1 ]]; then
+      pass "case-order resetSoonest marks the soonest weekly reset under 100%; mostHeadroom keeps the old mark"
+    else
+      fail "case-order: default=[$def_out] headroom=[$OUT]"
+    fi
+
+    rm -rf "$home" "$ctl"
+  }
+
+  # =========================================================================
+  # Case order-active: the active account is never marked, even when its
+  # weekly window resets soonest; an account whose window has not started
+  # (no reset times) or whose weekly reset has passed goes after one that has.
+  # =========================================================================
+  {
+    local home ctl
+    home="$(new_home)"
+    ctl="$(new_ctl)"
+
+    write_claude_json "$home" "UUID_ACTIVE"
+    write_live_credentials "$home" "REFRESH_ACT" "TOK_ACT" "$(future_ms)"
+    write_account_credentials "$home" "acct_active" "REFRESH_ACT" "TOK_ACT" "$(future_ms)"
+    write_account_oauth "$home" "acct_active" "UUID_ACTIVE"
+    write_account_credentials "$home" "acct_fresh" "REFRESH_FS" "TOK_FS" "$(future_ms)"
+    write_account_credentials "$home" "acct_passed" "REFRESH_PS" "TOK_PS" "$(future_ms)"
+    write_account_credentials "$home" "acct_started" "REFRESH_ST" "TOK_ST" "$(future_ms)"
+
+    set_usage_response "$ctl" "TOK_ACT" 200 "$(usage_body_at 20 60 3600 600)"
+    set_usage_response "$ctl" "TOK_FS" 200 '{"five_hour":{"utilization":0,"resets_at":null},"seven_day":{"utilization":0,"resets_at":null}}'
+    set_usage_response "$ctl" "TOK_PS" 200 "$(usage_body_at 0 0 3600 -600)"
+    set_usage_response "$ctl" "TOK_ST" 200 "$(usage_body_at 30 50 3600 $(( 5 * 86400 )))"
+
+    run_cc "$home" "$ctl" "" --no-switch --refresh
+    if printf '%s' "$OUT" | grep 'acct_started' | grep -q '<- resets soonest' \
+      && [[ "$(printf '%s' "$OUT" | grep -c '<-')" == 1 ]]; then
+      pass "case-order-active active never marked; not-started and passed resets go last"
+    else
+      fail "case-order-active: $OUT"
+    fi
+
+    rm -rf "$home" "$ctl"
   }
 
   # =========================================================================

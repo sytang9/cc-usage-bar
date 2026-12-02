@@ -1,5 +1,5 @@
-// VS Code sidebar + status bar for ccswitch (cc-usage-bar): every saved account's 5h/weekly usage, which one has
-// the most headroom, one-click switching, auto-switch. Usage comes from ccswitch's own per-account cache
+// VS Code sidebar + status bar for ccswitch (cc-usage-bar): every saved account's 5h/weekly usage, which one to
+// switch to next, one-click switching, auto-switch. Usage comes from ccswitch's own per-account cache
 // (~/.claude/accounts/<label>/.usage-cache, refreshed by `ccswitch usage`), or from a team snapshot file if
 // `claudeUsage.usageFile` is set.
 const vscode = require('vscode');
@@ -198,19 +198,33 @@ function resetText(epoch, short = false) {
     return short ? day : `${day} ${d.toTimeString().slice(0, 5)}`;
 }
 
-// Load = max(5h, weekly) (the CtrlA hub's rules); best = lowest load among qualifying accounts.
+// Switch order (claudeUsage.switchOrder), ccswitch's rule too. resetSoonest: the weekly window that resets soonest
+// first, then the 5h window that resets soonest, so room a reset would wipe is used first; a window with no reset time
+// has not started, loses nothing and goes last. mostHeadroom: the lowest load first.
+const ORDERS = ['resetSoonest', 'mostHeadroom'];
+const resetAt = (e, now) => Number.isFinite(e) && e > now ? e : Infinity;  // none, passed or not a number: last
+const BY_ORDER = {
+    resetSoonest: (now) => (x, y) => resetAt(x.week_reset_epoch, now) - resetAt(y.week_reset_epoch, now)
+        || resetAt(x.five_reset_epoch, now) - resetAt(y.five_reset_epoch, now) || loadOf(x) - loadOf(y),
+    mostHeadroom: () => (x, y) => loadOf(x) - loadOf(y),
+};
+const orderOf = (v) => ORDERS.includes(v) ? v : ORDERS[0];
+const switchOrder = () => orderOf(vscode.workspace.getConfiguration('claudeUsage').get('switchOrder'));
+const ORDER_WHY = { resetSoonest: 'first in switch order: reset soonest', mostHeadroom: 'most headroom' };
+
+// Load = max(5h, weekly) (the CtrlA hub's rules); qualifying accounts are ranked by ctx.order.
 function capacity(u, ctx) {
     const seats = u.accounts.filter((a) => (a.provider || 'claude') === 'claude' && (a.five_pct != null || a.week_pct != null));
-    const ranked = seats.filter((a) => qualifies(a, ctx)).sort((x, y) => loadOf(x) - loadOf(y));
+    const ranked = seats.filter((a) => qualifies(a, ctx)).sort(BY_ORDER[orderOf(ctx.order)](ctx.now));
     // Shown as next ('If you run out', ⇄): the account auto-switch would take (under both auto-switch percents, ctx.at),
-    // else the most headroom. With the default percents (100/100) both are ranked[0].
+    // else the first ranked. With the default percents (100/100) both are ranked[0].
     const auto = ranked.find((a) => !overAt({ five: a.five_pct, week: a.week_pct }, ctx.at || FULL)), best = auto || ranked[0];
     const fresh = Object.fromEntries(seats.map((a) => [a.label, isFresh(a, ctx.now)]));
     return { you: ctx.you,
         best: best ? { label: best.label, five: best.five_pct, week: best.week_pct } : null,
         loads: Object.fromEntries(seats.map((a) => [a.label, loadOf(a)])), fresh,
         pcts: Object.fromEntries(seats.map((a) => [a.label, { five: a.five_pct, week: a.week_pct }])),
-        ranked: ranked.map((a) => a.label),  // every switch target, most headroom first
+        ranked: ranked.map((a) => a.label),  // every switch target, in switch order
         autoNext: auto ? auto.label : null,
         activeFresh: !!ctx.you && fresh[ctx.you] === true,
         activeSwitchFresh: !!ctx.you && seats.some((a) => a.label === ctx.you && isFresh(a, ctx.now, SWITCH_FRESH_SECS)) };
@@ -222,7 +236,7 @@ const FULL = { five: 100, week: 100 };
 const overAt = (p, at) => !p ? null : p.five != null && p.five >= at.five ? 'five' : p.week != null && p.week >= at.week ? 'week' : null;
 
 // Auto-switch target: when the active account's 5h or weekly window has reached its own percent and its data is under
-// 15 min old, the qualifying account with the most headroom that is under BOTH percents (else the next check would
+// 15 min old, the first qualifying account in switch order that is under BOTH percents (else the next check would
 // switch straight back). Returns a label (ccswitch's rule) or null.
 function autoTarget(cap, at = FULL) {
     if (!cap.you || !cap.activeSwitchFresh || !overAt(cap.pcts[cap.you], at)) return null;
@@ -301,7 +315,7 @@ function readAccounts() {
     const now = Date.now() / 1000;
     const u = readSnapshot();
     u.accounts = u.accounts.map((a) => rolled(a, now));
-    const cap = capacity(u, { you: activeLabel(), isSaved: saved, relogin, now, at: autoAt() });
+    const cap = capacity(u, { you: activeLabel(), isSaved: saved, relogin, now, at: autoAt(), order: switchOrder() });
     const accounts = u.accounts.map((a) => ({ ...a, email: isClaude(a) ? emailOf(a.label) : null }));
     cap.loginHealth = loginHealth;
     cap.saved = fs.existsSync(CCSWITCH) ? accounts.map((a) => a.label).filter(saved) : null;  // null = no ccswitch
@@ -697,7 +711,7 @@ async function autoSwitch(cap, state, onDone) {
     if (!res.r) return res;
     if (!res.r.ok) { vscode.window.showErrorMessage(`Auto-switch to ${res.to} failed: ` + res.r.msg); return res; }
     onDone();
-    const next = await vscode.window.showWarningMessage(`Auto-switched Claude Code: ${res.from} is ${res.why}, now on ${res.to} (most headroom). Open Claude Code tabs use it from their next message.`, 'Turn auto-switch off');
+    const next = await vscode.window.showWarningMessage(`Auto-switched Claude Code: ${res.from} is ${res.why}, now on ${res.to} (${ORDER_WHY[switchOrder()]}). Open Claude Code tabs use it from their next message.`, 'Turn auto-switch off');
     if (next === 'Turn auto-switch off') changeAutoSwitch(false);
     return res;
 }
