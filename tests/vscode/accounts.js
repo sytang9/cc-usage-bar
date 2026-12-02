@@ -1,7 +1,7 @@
 // VS Code sidebar tests: reading accounts, panelData rows and counts, capacity, freshness and the team file.
 'use strict';
 const {
-    assert, fs, path, HOME, now, check, run, cfg, e, ctxFor, capNow, acct, capOf, four, opts, pdFour,
+    assert, fs, path, HOME, now, check, run, seat, cfg, e, ctxFor, capNow, acct, capOf, four, opts, pdFour,
 } = require('./harness');
 
 run(async () => {
@@ -163,6 +163,44 @@ run(async () => {
         assert.strictEqual(none.autoNext, null, 'no account under both percents: auto-switch has none');
         assert.strictEqual(none.best.label, 'B', 'manual switching still shows the most headroom');
         assert.strictEqual(capOf(a, 'work').best.label, 'B', 'default percents: most headroom, as before');
+    });
+
+    await check('switch order: resetSoonest (default) takes the weekly reset first, then the 5h reset; mostHeadroom keeps the old rule', () => {
+        const H = 3600, D = 86400;
+        const a = [acct('work', 100, 40, now - 60),
+            acct('A', 10, 40, now - 60, { week_reset_epoch: now + 6 * D }),
+            acct('B', 20, 70, now - 60, { week_reset_epoch: now + 10 * H }),
+            acct('C', 30, 70, now - 60, { week_reset_epoch: now + 10 * H, five_reset_epoch: now + 600 }),
+            acct('N', 0, 0, now - 60, { week_reset_epoch: null, five_reset_epoch: null })];
+        const cap = (order, at) => e.capacity({ accounts: a }, { you: 'work', isSaved: () => true, relogin: new Set(), now, at, order });
+        assert.deepStrictEqual(cap(undefined).ranked, ['C', 'B', 'A', 'N'], 'default: same weekly reset, so the sooner 5h reset wins; not started goes last');
+        assert.deepStrictEqual(cap('resetSoonest').ranked, ['C', 'B', 'A', 'N']);
+        assert.deepStrictEqual(cap('mostHeadroom').ranked, ['N', 'A', 'B', 'C'], 'old rule: lowest max(5h, weekly) first');
+        assert.deepStrictEqual(cap('bogus').ranked, cap('resetSoonest').ranked, 'an unknown value is the default');
+        const at = { five: 95, week: 70 }, c = cap(undefined, at);
+        assert.strictEqual(c.autoNext, 'A', 'B and C are at the weekly percent: the user percents still filter first');
+        assert.strictEqual(e.autoTarget({ ...c, activeSwitchFresh: true }, at), 'A');
+        const tie = [acct('work', 100, 40, now - 60), acct('X', 50, 50, now - 60), acct('Y', 20, 20, now - 60)];
+        assert.deepStrictEqual(e.capacity({ accounts: tie }, { you: 'work', isSaved: () => true, relogin: new Set(), now }).ranked, ['Y', 'X'],
+            'same resets: the lower load wins');
+    });
+
+    await check('switchOrder reads claudeUsage.switchOrder; anything else is resetSoonest', () => {
+        try {
+            for (const [v, want] of [[undefined, 'resetSoonest'], ['mostHeadroom', 'mostHeadroom'], ['resetSoonest', 'resetSoonest'], ['x', 'resetSoonest'], [1, 'resetSoonest']]) {
+                cfg.switchOrder = v;
+                assert.strictEqual(e.switchOrder(), want, String(v));
+            }
+            const halfCache = { fetched_at: now - 60, five_hour_pct: null, seven_day_pct: 30, five_hour_reset_epoch: null, seven_day_reset_epoch: now + 3600 };
+            seat('half', 'half@x.example', halfCache);
+            delete cfg.switchOrder;
+            assert.strictEqual(e.readAccounts().cap.best.label, 'half', 'default: half\'s weekly window resets first');
+            cfg.switchOrder = 'mostHeadroom';
+            assert.strictEqual(e.readAccounts().cap.best.label, 'personal', 'readAccounts passes the setting');
+        } finally {
+            delete cfg.switchOrder;
+            seat('half', 'half@x.example', { fetched_at: now - 60, five_hour_pct: null, seven_day_pct: 30, five_hour_reset_epoch: null, seven_day_reset_epoch: now + 4 * 86400 });
+        }
     });
 
     await check('autoPct and autoLabel: a whole percent from 50 to 100, else 100; one label when the two match', () => {

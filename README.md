@@ -34,11 +34,11 @@ block above is the plain-text equivalent.
 - **`ccswitch`** — log in to a Claude account and save it under a
   label (or save the current login), list saved accounts, switch between them, or delete one.
 - **`ccswitch usage`** — an all-account monitor: polls the 5h/weekly usage
-  for every saved account so you can see at a glance which one has the most
-  headroom, then optionally switch straight to it.
+  for every saved account so you can see at a glance which one to use next,
+  then optionally switch straight to it.
 - **`vscode/`** (optional, `./install.sh --vscode`) — the same accounts in a
-  VS Code sidebar and status bar: usage bars, which account has the most
-  headroom, one-click switching, and an opt-in auto-switch.
+  VS Code sidebar and status bar: usage bars, which account to use next,
+  one-click switching, and an opt-in auto-switch.
 
 ## Requirements
 
@@ -234,12 +234,17 @@ window's reset countdown, so you can decide where to switch before you do it:
   ACCOUNT     5H                  WEEK                RESET(5h)   RESET(wk)
 * claude001   █▍··········  11%   ████········  33%   4h 11m      3d 21h
   claude003   ············   0%   ████████████ 100%   —           10h 0m
-  shanyuan    █▌··········  12%   ▎···········   2%   1h 41m      5d 7h      <- most headroom
+  shanyuan    █▌··········  12%   ▎···········   2%   1h 41m      1d 7h      <- resets soonest
 ```
 
-- The active account is starred; the one with the **most headroom** is flagged.
-  Headroom accounts for *both* limits (the higher of 5h/weekly), so an account
-  that is idle on 5h but maxed for the week is never flagged as free.
+- The active account is starred; the account to switch to next is flagged. By
+  default that is the account under 100% whose **weekly window resets
+  soonest** (then the 5-hour window), so room that a reset would wipe is used
+  first. An account whose window has not started goes last. Set
+  `CCSWITCH_SWITCH_ORDER=mostHeadroom` for the old rule: the **most headroom**,
+  which counts *both* limits (the higher of 5h/weekly), so an account that is
+  idle on 5h but maxed for the week is never flagged as free. The VS Code
+  setting `claudeUsage.switchOrder` takes the same two values.
 - `RESET(5h)` shows `—` when 5-hour usage is 0% (the API reports no active
   window to reset yet) — the row still shows real weekly numbers.
 - If an account's stored access token is rejected (expired, or revoked/rotated
@@ -279,7 +284,7 @@ after the Claude accounts:
   other failure (a 403, a timeout after 15 s, a response with no known
   window) shows `—` and is not cached.
 - **Single account.** There is one Codex login per `CODEX_HOME`, and it is
-  never offered as a switch target or flagged as most headroom.
+  never offered as a switch target or flagged as the next account.
 - Windows the plan does not report show `—` (some plans report only the
   weekly window). Results are cached in `${CODEX_HOME:-~/.codex}/.usage-cache`
   (mode `600`, no token or account id) under the same 4-minute cache and
@@ -405,7 +410,10 @@ bottom:
   Each is checked against its own window only, never mixed: with 5h at 95 and
   weekly at 100, a 96% weekly window does not switch. The label then reads, for
   example, **Auto-switch at 5h 95% · weekly 100%**. The target must be under
-  both percents, so it never switches straight back. Turning it on opens one confirmation dialog
+  both percents, so it never switches straight back. Among those, it takes
+  the first in `claudeUsage.switchOrder`: `resetSoonest` (default; the weekly
+  window that resets soonest, then the 5-hour one) or `mostHeadroom` (the rule
+  before 1.15.0). Turning it on opens one confirmation dialog
   that says so, and VS Code records your answer on this machine. Auto-switch
   never acts without that answer: if the setting is on from Settings,
   settings.json or an older version, the sidebar shows the same dialog once, and

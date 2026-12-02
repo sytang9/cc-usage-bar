@@ -420,8 +420,9 @@ case7_headers_via_config() {
 case8_cache_headroom_switch() {
   local env creds_before creds_after r5
   env="$(new_env)"
-  # The Claude account is nearly full; codex is idle. Headroom must still name
-  # the Claude account, because codex is not a switch target.
+  # The Claude account is nearly full; codex is idle. Codex is never marked as
+  # the next account (it is not a switch target); the only Claude account is
+  # the active one, so nothing is marked.
   setup_claude "$env" 90 95
   write_codex_auth "$env" chatgpt "$(future 864000)"
   r5="$(future 7200)"
@@ -431,7 +432,7 @@ case8_cache_headroom_switch() {
   local after_two
   after_two="$(count "$env" wham_count)"
   local headroom_line
-  headroom_line="$(printf '%s\n' "$PLAIN" | grep 'most headroom')"
+  headroom_line="$(printf '%s\n' "$PLAIN" | grep '<- resets soonest')"
 
   creds_before="$(sha256sum <"$env/home/.claude/.credentials.json")"
   run_cc "$env" set "codex" --refresh
@@ -439,7 +440,7 @@ case8_cache_headroom_switch() {
 
   if [[ "$after_two" == "1" ]] \
     && [[ "$(count "$env" wham_count)" == "2" ]] \
-    && [[ "$headroom_line" == *"work"* ]] && [[ "$headroom_line" != *"codex"* ]] \
+    && [[ "$headroom_line" != *"codex"* ]] \
     && printf '%s' "$PLAIN" | grep -q "no saved account named 'codex'" \
     && [[ "$creds_before" == "$creds_after" ]] \
     && [[ ! -d "$env/home/.claude/accounts/codex" ]]; then
