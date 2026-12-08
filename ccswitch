@@ -12,7 +12,7 @@
 # Bumped by hand. ccswitch is copied into ~/.claude by install.sh, so an
 # installed copy cannot be traced back to the checkout it came from -- this is
 # the only way to ask one what it is.
-CCSWITCH_VERSION="1.3.2"
+CCSWITCH_VERSION="1.4.0"
 
 set -uo pipefail
 
@@ -1691,19 +1691,36 @@ finish_row() {
   fi
 }
 
-# find_headroom_label <<< rows: pipe of "label|state|five_pct|week_pct" ->
-# echoes the label with the MOST headroom among rows in the "ok" state. A
-# window with the most headroom is the one whose tighter limit (the higher of
-# its 5-hour and weekly utilization) is lowest -- an account at 0% 5h but 100%
-# weekly has no real headroom, so weekly must count too. Empty output if no
+# find_next_label <<< rows: pipe of
+# "label|state|five_pct|week_pct|five_reset|week_reset|marker" -> echoes the
+# label to switch to next among rows in the "ok" state that are not the active
+# account (marker '*'), in the
+# order CCSWITCH_SWITCH_ORDER names (the VS Code setting claudeUsage.switchOrder
+# uses the same rule and values):
+#   resetSoonest (default): among rows under 100%, the weekly window that resets
+#     soonest, then the 5-hour window that resets soonest, then the lower load.
+#     Room that a reset would wipe is used first. A window with no reset time,
+#     or one whose reset has passed, has not started and loses nothing: last.
+#   mostHeadroom: the lowest load, where load is the higher of the 5-hour and
+#     weekly percent (an account at 0% 5h but 100% weekly has no headroom).
+# With no row under 100%, both orders give the lowest load. Empty output if no
 # row is in the "ok" state.
-find_headroom_label() {
-  awk -F'|' '
-    $2 == "ok" {
+switch_order() {
+  [[ "${CCSWITCH_SWITCH_ORDER:-}" == "mostHeadroom" ]] && echo mostHeadroom || echo resetSoonest
+}
+find_next_label() {
+  awk -F'|' -v order="$(switch_order)" -v now="$(date +%s)" '
+    function at(e) { return (e ~ /^[0-9]+$/ && e + 0 > now) ? e + 0 : 1e18 }
+    $2 == "ok" && index($7, "*") == 0 {
       u = ($3 + 0 > $4 + 0) ? $3 + 0 : $4 + 0
-      if (!seen || u < best) { best = u; label = $1; seen = 1 }
+      if (!hseen || u < hbest) { hbest = u; hlabel = $1; hseen = 1 }
+      if (order != "resetSoonest" || u >= 100) next
+      w = at($6); f = at($5)
+      if (!rseen || w < rw || (w == rw && (f < rf || (f == rf && u < ru)))) {
+        rw = w; rf = f; ru = u; rlabel = $1; rseen = 1
+      }
     }
-    END { if (seen) print label }
+    END { if (rseen) print rlabel; else if (hseen) print hlabel }
   '
 }
 
@@ -1941,7 +1958,7 @@ cmd_usage() {
   # Phase 3 (serial): assemble rows in label order, running the rare 401/403
   # refresh-and-retry. Order is the sorted label order saved_labels produces, so
   # output does not depend on which fetch finished first.
-  local rows="" headroom_lookup="" row fetch_result
+  local rows="" next_lookup="" row fetch_result
   for label in $labels; do
     state=""; marker=""; access=""; refresh=""; did_refresh=""   # see phase 2
     IFS='|' read -r state marker access refresh did_refresh <"$resolve_dir/$label"
@@ -1952,20 +1969,20 @@ cmd_usage() {
       row="$(finish_row "$label" "$marker" "$access" "$refresh" "$did_refresh" "$fetch_result")"
     fi
     rows+="${row}"$'\n'
-    headroom_lookup+="$(echo "$row" | awk -F'|' '{print $1"|"$3"|"$4"|"$5}')"$'\n'
+    next_lookup+="$(echo "$row" | awk -F'|' '{print $1"|"$3"|"$4"|"$5"|"$6"|"$7"|"$2}')"$'\n'
   done
 
-  local headroom_label
-  headroom_label="$(echo "$headroom_lookup" | find_headroom_label)"
+  local next_label
+  next_label="$(echo "$next_lookup" | find_next_label)"
 
-  # --json stops here with the Codex row added after the headroom pick: no
+  # --json stops here with the Codex row added after the next-account pick: no
   # table, no prompt.
   if [[ "$json" == "1" ]]; then
     usage_json_document "$rows" "$login_health" "$reason" "$(codex_json_state)"
     return 0
   fi
 
-  # The Codex row joins AFTER the headroom pick and the switch prompt only
+  # The Codex row joins AFTER the next-account pick and the switch prompt only
   # accepts saved Claude labels, so it is never offered as a switch target.
   local codex_row
   if codex_row="$(codex_usage_row "$USAGE_BYPASS_CACHE")"; then
@@ -1993,8 +2010,8 @@ cmd_usage() {
     line+="$(usage_reset_cell "$p5reset")"
     line+="   "
     line+="$(usage_reset_cell "$p7reset")"
-    if [[ -n "$headroom_label" ]] && [[ "$label" == "$headroom_label" ]]; then
-      line+="  <- most headroom"
+    if [[ -n "$next_label" ]] && [[ "$label" == "$next_label" ]]; then
+      if [[ "$(switch_order)" == "mostHeadroom" ]]; then line+="  <- most headroom"; else line+="  <- resets soonest"; fi
     fi
     printf '%s\n' "$line"
   done <<<"$rows"
@@ -2212,6 +2229,8 @@ COMMANDS
 usage FLAGS
   --no-switch   just print the table, do not prompt to switch
   --refresh     bypass the 4-minute usage cache and re-poll now
+                CCSWITCH_SWITCH_ORDER=mostHeadroom marks the emptiest account
+                instead of the one whose weekly window resets soonest
   --json        print one JSON document (implies --no-switch)
   --relaunch    after switching from the prompt, exec the claude CLI
 
@@ -2224,7 +2243,7 @@ GETTING STARTED (enroll each account once)
      (or, if already logged in:    ccswitch save work)
   3. From then on:  ccswitch            (see them + who is active)
                     ccswitch personal   (switch; open sessions follow on their next message)
-                    ccswitch usage       (compare headroom, pick where to go)
+                    ccswitch usage       (compare usage, pick where to go)
 
 NOTES
   Switching swaps the stored credentials. Running Claude Code sessions re-read
