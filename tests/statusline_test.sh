@@ -369,6 +369,36 @@ case15() {
   fi
 }
 
+# --- Case 16: empty or non-numeric window percentages show a dash, not 0% --
+case16() {
+  local home_dir input label bad
+  home_dir="$(make_sandbox)"
+  bad=""
+  for input in \
+    '{"rate_limits":{}}' \
+    '{"rate_limits":{"five_hour":{},"seven_day":{}}}' \
+    '{"rate_limits":{"five_hour":{"used_percentage":null},"seven_day":{"used_percentage":"abc"}}}' \
+    '{"rate_limits":{"five_hour":{"used_percentage":true},"seven_day":{"used_percentage":[]}}}'; do
+    OUT="$(printf '%s' "$input" | HOME="$home_dir" bash "$TARGET" 2>&1)"
+    if printf '%s' "$OUT" | grep -q '[0-9]%' || ! printf '%s' "$OUT" | grep -qF "—"; then
+      bad+=" $input"
+    fi
+  done
+
+  OUT="$(printf '%s' '{"rate_limits":{"seven_day":{"used_percentage":0}}}' | HOME="$home_dir" bash "$TARGET" 2>&1)"
+  if ! printf '%s' "$OUT" | grep -q 'WK.*  0%' || printf '%s' "$OUT" | sed 's/WK.*//' | grep -q '[0-9]%'; then
+    bad+=" mixed-window"
+  fi
+
+  if [[ -z "$bad" ]]; then
+    pass "case16 empty/non-numeric window pct shows dash; real 0 and missing 5H stay independent"
+  else
+    fail "case16 false 0% for:$bad"
+  fi
+
+  rm -rf "$home_dir"
+}
+
 main() {
   if [[ ! -x "$TARGET" ]]; then
     echo "FAIL: target script not found or not executable: $TARGET"
@@ -390,6 +420,7 @@ main() {
   case13
   case14
   case15
+  case16
 
   echo
   echo "----------------------------------------"
