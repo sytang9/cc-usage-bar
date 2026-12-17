@@ -72,6 +72,7 @@ if [[ "$url" == "https://chatgpt.com/backend-api/wham/usage" ]]; then
   [[ -z "$body" ]] && body='{}'
   printf '%s\n%s' "$body" "${status:-500}"
 elif [[ "$url" == *"/api/oauth/usage" ]]; then
+  grep -qE '^max-time = [0-9]+$' "$config_file" && echo claude_maxtime_ok >>"$CURL_STUB_DIR/calls/headers"
   echo x >>"$CURL_STUB_DIR/calls/claude_count"
   cat "$CURL_STUB_DIR/claude.body"
   printf '\n200'
@@ -80,7 +81,14 @@ else
   printf '{}\n500'
 fi
 STUB
-  chmod +x "$STUB_BIN/curl"
+  # ccswitch must never run Codex itself (that could refresh, and so rotate, its token).
+  cat >"$STUB_BIN/codex" <<'STUB'
+#!/usr/bin/env bash
+echo x >>"$CURL_STUB_DIR/calls/codex_count"
+echo "STUB: codex was run" >&2
+exit 97
+STUB
+  chmod +x "$STUB_BIN/curl" "$STUB_BIN/codex"
 }
 
 # new_env -> a sandbox dir holding home/, codex/ and ctl/ (stub control).
@@ -172,6 +180,8 @@ run_cc() {
   shift 3
   local -a extra_env=(-u CODEX_HOME)
   [[ "$codex_mode" == "set" ]] && extra_env=(CODEX_HOME="$env/codex")
+  local auth_before
+  auth_before="$(sha256sum "$env/codex/auth.json" 2>/dev/null)"
   OUT="$(env "${extra_env[@]}" PATH="$STUB_BIN:$PATH" HOME="$env/home" CURL_STUB_DIR="$env/ctl" \
     CCSWITCH_REFRESH_CMD=/bin/false bash "$TARGET" usage "$@" <<<"$stdin_text" 2>&1)"
   EXIT_CODE=$?
@@ -179,6 +189,9 @@ run_cc() {
   cat "$env/ctl/calls/argv.log" >>"$ALL_ARGV_LOG" 2>/dev/null || true
   cat "$env/codex/.usage-cache" >>"$ALL_CACHE_LOG" 2>/dev/null || true
   PLAIN="$(printf '%s' "$OUT" | sed 's/\x1b\[[0-9;]*m//g')"
+  # True for every case: auth.json is only read, and the codex binary never runs.
+  [[ "$(sha256sum "$env/codex/auth.json" 2>/dev/null)" == "$auth_before" ]] || fail "run_cc: auth.json changed"
+  [[ ! -e "$env/ctl/calls/codex_count" ]] || fail "run_cc: the codex binary was run"
 }
 
 count() { wc -l <"$1/ctl/calls/$2" | tr -d '[:space:]'; }
@@ -408,8 +421,8 @@ case7_headers_via_config() {
   run_cc "$env" set "" --no-switch
   headers="$(sort "$env/ctl/calls/headers" | tr '\n' ' ')"
 
-  if [[ "$headers" == "account_ok auth_ok maxtime_ok ua_ok " ]]; then
-    pass "case7 Authorization, ChatGPT-Account-Id, User-Agent and a max-time sent"
+  if [[ "$headers" == "account_ok auth_ok claude_maxtime_ok maxtime_ok ua_ok " ]]; then
+    pass "case7 Authorization, ChatGPT-Account-Id, User-Agent and a max-time sent; the Claude GET has a max-time too"
   else
     fail "case7 headers (got: $headers)"
   fi
@@ -674,6 +687,136 @@ case18_json_codex_without_claude_accounts() {
   rm -rf "$env"
 }
 
+# --- Case 19 (#7): a Claude account labelled codex; only its row is marked next ---
+case19_claude_account_named_codex() {
+  local env r7
+  env="$(new_env)"
+  setup_claude "$env" 90 95
+  mkdir -p "$env/home/.claude/accounts/codex"
+  jq -c '.claudeAiOauth.accessToken = "TOK_CLAUDE_TWO" | .claudeAiOauth.refreshToken = "REFRESH_CLAUDE_TWO"' \
+    "$env/home/.claude/accounts/work/credentials.json" >"$env/home/.claude/accounts/codex/credentials.json"
+  jq -cn '{accountUuid: "UUID_TWO"}' >"$env/home/.claude/accounts/codex/oauthAccount.json"
+  write_codex_auth "$env" chatgpt "$(future 864000)"
+  r7="$(future 300000)"
+  set_wham "$env" 200 "$(wham_body "$(window 7 604800 "$r7")" null)"
+  run_cc "$env" set "" --no-switch
+
+  if [[ "$(codex_line | wc -l)" == 2 ]] \
+    && [[ "$(printf '%s\n' "$PLAIN" | grep -c '<- ')" == 1 ]] \
+    && codex_line | head -n1 | grep -q ' 90% .*<- resets soonest' \
+    && codex_line | tail -n1 | grep -q ' 7% '; then
+    pass "case19 a Claude account labelled codex: only its own row is marked as next"
+  else
+    fail "case19 label collision"
+    printf '%s\n' "$PLAIN"
+  fi
+  rm -rf "$env"
+}
+
+# --- Case 20 (#7): a cache that cannot be written is said, once per file ------
+# A read-only directory in the cache file's place makes the rename fail (not for root).
+case20_cache_write_failure_warns() {
+  local env codex_cache claude_cache
+  env="$(new_env)"
+  setup_claude "$env" 10 20
+  write_codex_auth "$env" chatgpt "$(future 864000)"
+  set_wham "$env" 200 "$(cat "$REAL_FIXTURE")"
+  codex_cache="$env/codex/.usage-cache"; claude_cache="$env/home/.claude/accounts/work/.usage-cache"
+  mkdir -p "$codex_cache/x" "$claude_cache/x"
+  chmod 500 "$codex_cache" "$claude_cache"
+  run_cc "$env" set "" --no-switch
+  chmod 700 "$codex_cache" "$claude_cache"
+
+  if [[ "$(printf '%s\n' "$PLAIN" | grep -c "Warning: cannot write $codex_cache;")" == 1 ]] \
+    && [[ "$(printf '%s\n' "$PLAIN" | grep -c "Warning: cannot write $claude_cache;")" == 1 ]] \
+    && printf '%s' "$PLAIN" | grep -q '^\* work .* 10% ' \
+    && [[ "$EXIT_CODE" -eq 0 ]]; then
+    pass "case20 an unwritable cache gives one warning naming the file, and the row stays"
+  else
+    fail "case20 cache write failure (exit=$EXIT_CODE)"
+    printf '%s\n' "$PLAIN"
+  fi
+  rm -rf "$env"
+}
+
+# --- Case 21 (#7): a broken auth.json is not silently "no login" ---------------
+case21_broken_auth_warns() {
+  local env bad ok=1
+  env="$(new_env)"
+  setup_claude "$env" 10 20
+  for bad in '{"auth_mode": "chatgpt", "tok' '' '[1]' '{"auth_mode":"chatgpt","tokens":{}}' '{"auth_mode":"chatgpt"}'; do
+    printf '%s' "$bad" >"$env/codex/auth.json"
+    run_cc "$env" set "" --no-switch
+    [[ "$(printf '%s\n' "$PLAIN" | grep -c "^Warning: .*$env/codex/auth.json")" == 1 ]] && [[ -z "$(codex_line)" ]] \
+      && [[ "$EXIT_CODE" -eq 0 ]] || { ok=0; echo "  not said for: $bad"; }
+  done
+  printf '%s' '{"auth_mode":"apikey","OPENAI_API_KEY":"x"}' >"$env/codex/auth.json"
+  run_cc "$env" set "" --no-switch
+  [[ "$PLAIN" != *Warning* ]] || { ok=0; echo "  API-key mode must stay silent"; }
+  if [[ "$ok" == 1 ]]; then
+    pass "case21 a corrupt or token-less ChatGPT auth.json gives one warning; API-key mode none"
+  else
+    fail "case21 broken auth.json"
+  fi
+  rm -rf "$env"
+}
+
+# --- Case 22 (#7): a 200 after the backoff has ended clears it ------------------
+case22_backoff_end_resets() {
+  local env now
+  env="$(new_env)"
+  setup_claude "$env" 10 20
+  write_codex_auth "$env" chatgpt "$(future 864000)"
+  now="$(date +%s)"
+  jq -cn --argjson fa "$((now - 5000))" --argjson rl "$((now - 5))" \
+    '{fetched_at: $fa, five_hour_pct: 31, seven_day_pct: 12, five_hour_reset_epoch: null, seven_day_reset_epoch: null, rate_limited_until: $rl, plan_type: "plus"}' \
+    >"$env/codex/.usage-cache"
+  set_wham "$env" 200 "$(cat "$REAL_FIXTURE")"
+  run_cc "$env" set "" --no-switch
+  if [[ "$(cache_get "$env" .rate_limited_until)" == "null" ]] && [[ "$(cache_get "$env" .seven_day_pct)" == "0" ]] \
+    && [[ "$(count "$env" wham_count)" == "1" ]]; then
+    pass "case22 a 200 after the backoff ended resets rate_limited_until"
+  else
+    fail "case22 backoff end (cache=$(cat "$env/codex/.usage-cache" 2>/dev/null))"
+  fi
+  rm -rf "$env"
+}
+
+# --- Case 23 (#7): a token that expires inside the skew counts as expired --------
+case23_token_inside_skew() {
+  local env skew
+  env="$(new_env)"
+  setup_claude "$env" 10 20
+  skew="$(sed -n 's/^TOKEN_EXPIRY_SKEW_SECONDS=\([0-9]*\).*/\1/p' "$TARGET")"
+  write_codex_auth "$env" chatgpt "$(future "$((skew / 2))")"
+  set_wham "$env" 200 "$(cat "$REAL_FIXTURE")"
+  run_cc "$env" set "" --no-switch
+  if [[ "$skew" -gt 10 ]] && [[ "$(count "$env" wham_count)" == "0" ]] && codex_line | grep -q expired; then
+    pass "case23 a token inside the expiry skew -> expired, no call"
+  else
+    fail "case23 skew (skew=$skew wham=$(count "$env" wham_count))"
+  fi
+  rm -rf "$env"
+}
+
+# --- Case 24 (#7): the reset columns as text ----------------------------------------
+case24_reset_columns_text() {
+  local env
+  env="$(new_env)"
+  setup_claude "$env" 10 20
+  write_codex_auth "$env" chatgpt "$(future 864000)"
+  # +30 s: the countdown cannot tick over to the next minute during the run.
+  set_wham "$env" 200 "$(wham_body "$(window 42 18000 "$(future 7530)")" "$(window 7 604800 "$(future 277230)")")"
+  run_cc "$env" set "" --no-switch
+  if codex_line | grep -qE ' 7% +2h 5m +3d 5h *$'; then
+    pass "case24 the reset columns read 2h 5m and 3d 5h"
+  else
+    fail "case24 reset columns"
+    printf '%s\n' "$PLAIN"
+  fi
+  rm -rf "$env"
+}
+
 main() {
   write_curl_stub
 
@@ -696,6 +839,12 @@ main() {
   case16_json_codex_expired_keeps_stale_numbers
   case17_json_codex_errors
   case18_json_codex_without_claude_accounts
+  case19_claude_account_named_codex
+  case20_cache_write_failure_warns
+  case21_broken_auth_warns
+  case22_backoff_end_resets
+  case23_token_inside_skew
+  case24_reset_columns_text
 
   # Security, LAST so every case above has logged its output first: no Codex
   # access token, account id or JWT subject may appear in any output, any

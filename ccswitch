@@ -103,6 +103,10 @@ trap 'cleanup_tmpdir; exit 143' TERM
 # Code accounts start showing "re-login" after a real (non-test) run, check
 # this constant first -- it is the single most likely thing to have moved.
 USAGE_API_URL="https://api.anthropic.com/api/oauth/usage"
+# Cap on each usage GET, Claude and Codex. Without it one stalled connection
+# hangs the whole table and the sidebar's and the CtrlA poller's runs behind it.
+# A timeout gives no usable answer, which renders as a dash row.
+USAGE_MAX_TIME_SECONDS=15
 USAGE_API_BETA_HEADER="oauth-2025-04-20"
 TOKEN_REFRESH_URL="https://platform.claude.com/v1/oauth/token"
 OAUTH_CLIENT_ID="9d1c250a-e61b-44d9-88ed-5944d1962f5e"
@@ -813,6 +817,7 @@ fetch_usage_raw() {
   {
     printf 'header = "Authorization: Bearer %s"\n' "$token"
     printf 'header = "anthropic-beta: %s"\n' "$USAGE_API_BETA_HEADER"
+    printf 'max-time = %s\n' "$USAGE_MAX_TIME_SECONDS"
   } >"$cfgfile"
   curl -sS -o - -w '\n%{http_code}' --config "$cfgfile" "$USAGE_API_URL" 2>/dev/null
   rm -f "$cfgfile"
@@ -1229,12 +1234,21 @@ read_usage_cache() {
   echo "$content" | jq -e . >/dev/null 2>&1 && echo "$content" || echo "{}"
 }
 
+# write_cache <file> <json>: file_write for a usage cache. A failure (full disk,
+# no permission) never fails the run, but it is said: without the cache, the TTL
+# and the 429 backoff stop working and every run calls the API again.
+write_cache() {
+  file_write "$1" "$2" 2>/dev/null \
+    || echo "Warning: cannot write $1; until that works, every run asks the usage API again." >&2
+  return 0
+}
+
 # write_usage_cache <label> <json> -> writes atomically (tmp file + rename,
 # same pattern as attempt_refresh's credentials write-back) so a reader
 # never observes a partially-written cache file.
 write_usage_cache() {
   local label="$1" json="$2"
-  file_write "$(usage_cache_file "$label")" "$json"
+  write_cache "$(usage_cache_file "$label")" "$json"
 }
 
 USAGE_HISTORY_KEEP_SECONDS=$((30 * 86400))
@@ -1359,10 +1373,6 @@ CODEX_USER_AGENT="codex_cli_rs/0.0.0"
 # are not stable (on 2026-10-06 the weekly window sat in primary).
 CODEX_FIVE_HOUR_WINDOW_SECONDS=18000
 CODEX_SEVEN_DAY_WINDOW_SECONDS=604800
-# The Codex GET runs on the table's critical path: without a cap, a stalled
-# chatgpt.com connection would hang the Claude rows too. A timeout returns
-# status 000, which already renders as a dash row.
-CODEX_USAGE_MAX_TIME_SECONDS=15
 
 # read_codex_auth -> "access_token|account_id|exp_epoch_seconds", or non-zero
 # with no output when there is no usable ChatGPT-mode login (missing file,
@@ -1382,6 +1392,19 @@ read_codex_auth() {
   ' "$CODEX_AUTH_FILE" 2>/dev/null
 }
 
+# warn_codex_auth: why read_codex_auth found no login, when that is a fault: a
+# broken auth.json, or ChatGPT mode with no token. No file and API-key mode are
+# normal and stay silent.
+warn_codex_auth() {
+  local mode
+  [[ -f "$CODEX_AUTH_FILE" ]] || return 0
+  if ! mode="$(jq -rn 'input | .auth_mode // empty' "$CODEX_AUTH_FILE" 2>/dev/null)"; then
+    echo "Warning: cannot read $CODEX_AUTH_FILE; no Codex row. Run codex to log in again." >&2
+  elif [[ "$mode" == "chatgpt" ]]; then
+    echo "Warning: $CODEX_AUTH_FILE has no access token; no Codex row. Run codex to log in again." >&2
+  fi
+}
+
 # fetch_codex_usage_raw <access_token> <account_id> -> "<body>\n<http_status>",
 # same convention and same --config secrecy as fetch_usage_raw. The ONLY place
 # that knows the Codex endpoint and its headers.
@@ -1393,7 +1416,7 @@ fetch_codex_usage_raw() {
     printf 'header = "Authorization: Bearer %s"\n' "$token"
     printf 'header = "ChatGPT-Account-Id: %s"\n' "$account_id"
     printf 'header = "User-Agent: %s"\n' "$CODEX_USER_AGENT"
-    printf 'max-time = %s\n' "$CODEX_USAGE_MAX_TIME_SECONDS"
+    printf 'max-time = %s\n' "$USAGE_MAX_TIME_SECONDS"
   } >"$cfgfile"
   curl -sS -o - -w '\n%{http_code}' --config "$cfgfile" "$CODEX_USAGE_API_URL" 2>/dev/null
   rm -f "$cfgfile"
@@ -1449,7 +1472,7 @@ codex_cache_row() {
 # stale instead of being overwritten.
 codex_usage_row() {
   local bypass_cache="$1" auth token account_id exp
-  auth="$(read_codex_auth)" || return 1
+  auth="$(read_codex_auth)" || { warn_codex_auth; return 1; }
   IFS='|' read -r token account_id exp <<<"$auth"
 
   if [[ "$exp" =~ ^[0-9]+$ ]] && is_token_expired "$(( exp * 1000 ))"; then
@@ -1482,7 +1505,7 @@ codex_usage_row() {
       new_cache="$(echo "$cache" | jq -c --argjson rl "$((now + USAGE_RATE_LIMIT_BACKOFF_SECONDS))" \
         '{fetched_at: 0, five_hour_pct: null, seven_day_pct: null, five_hour_reset_epoch: null,
           seven_day_reset_epoch: null, plan_type: null} + . + {rate_limited_until: $rl}')"
-      file_write "$CODEX_USAGE_CACHE_FILE" "$new_cache"
+      write_cache "$CODEX_USAGE_CACHE_FILE" "$new_cache"
       codex_cache_row "$new_cache" wait
       ;;
     # Only 401 means the login expired. A 403 can be a Cloudflare challenge or
@@ -1494,7 +1517,7 @@ codex_usage_row() {
         return 0
       fi
       new_cache="$(echo "$parsed" | jq -c --argjson fa "$now" '{fetched_at: $fa} + . + {rate_limited_until: null}')"
-      file_write "$CODEX_USAGE_CACHE_FILE" "$new_cache"
+      write_cache "$CODEX_USAGE_CACHE_FILE" "$new_cache"
       codex_cache_row "$new_cache" dash
       ;;
     *) echo "dash||||" ;;
@@ -2010,7 +2033,7 @@ cmd_usage() {
   # accepts saved Claude labels, so it is never offered as a switch target.
   local codex_row
   if codex_row="$(codex_usage_row "$USAGE_BYPASS_CACHE")"; then
-    rows+="codex|  |${codex_row}"$'\n'
+    rows+="codex|  |${codex_row}||codex"$'\n'
   fi
 
   # The FABLE column (its own weekly limit) shows only when an account has one.
@@ -2020,8 +2043,10 @@ cmd_usage() {
     "  ACCOUNT" "$USAGE_CELL_WIDTH" "5H" "$USAGE_CELL_WIDTH" "WEEK" "$fable_header" \
     "$USAGE_RESET_WIDTH" "RESET(5h)" "RESET(wk)")"
   printf '%s\n' "$(usage_dim "$header_text")"
-  local marker state p5 p7 p5reset p7reset line s5 s7 sf
-  while IFS='|' read -r label marker state p5 p7 p5reset p7reset fable; do
+  local marker state p5 p7 p5reset p7reset line s5 s7 sf kind
+  # kind is empty for a Claude row. A Claude account may be labelled "codex"
+  # too, so the next-account mark must not go by label alone.
+  while IFS='|' read -r label marker state p5 p7 p5reset p7reset fable kind; do
     [[ -z "$label" ]] && continue
     # An ok row can lack one window (Codex only reports the windows a plan
     # has); that cell is a dash, not a 0% meter.
@@ -2038,7 +2063,7 @@ cmd_usage() {
     line+="$(usage_reset_cell "$p5reset")"
     line+="   "
     line+="$(usage_reset_cell "$p7reset")"
-    if [[ -n "$next_label" ]] && [[ "$label" == "$next_label" ]]; then
+    if [[ -z "$kind" ]] && [[ -n "$next_label" ]] && [[ "$label" == "$next_label" ]]; then
       if [[ "$(switch_order)" == "mostHeadroom" ]]; then line+="  <- most headroom"; else line+="  <- resets soonest"; fi
     fi
     printf '%s\n' "$line"
