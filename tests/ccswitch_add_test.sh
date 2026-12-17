@@ -287,6 +287,144 @@ if [[ $EXIT_CODE -eq 130 ]] && [[ "$(pair_sum work 2>/dev/null)" == "$OLD_SUM" ]
   pass "a signal between the two renames restores the old snapshot under its label"
 else fail "mid-swap signal (exit=$EXIT_CODE): $(ls -A "$ACC") $OUT"; fi
 
+# 22. the sweep (#29): kill -9 runs no trap. An mv shim kills ccswitch at one of the two renames; the next
+# command cleans up. KILL_AT: before1 (staging built), after1 (label moved aside), after2 (new one in place).
+cat >"$MVBIN/mv" <<FAKE
+#!/usr/bin/env bash
+at=""
+[[ "\$1" == "$ACC/work" ]] && at=1
+[[ "\$2" == "$ACC/work" ]] && [[ "\$1" == "$ACC/.staging.work."* ]] && at=2
+[[ -n "\$at" && "\$KILL_AT" == "before\$at" ]] && { kill -KILL "\$PPID"; exit 1; }
+"$REAL_MV" "\$@"; rc=\$?
+[[ -n "\$at" && "\$KILL_AT" == "after\$at" ]] && kill -KILL "\$PPID"
+exit "\$rc"
+FAKE
+staging_count() { find "$ACC" -maxdepth 1 -name '.staging.*' | wc -l | tr -d ' '; }
+list_now() { OUT="$(HOME="$HOME_DIR" PATH="$BIN:$PATH" TMPDIR="$SCRATCH" bash "$TARGET" "$@" 2>&1)"; EXIT_CODE=$?; }
+killed_add() {  # killed_add <KILL_AT> <new uuid>
+  { HOME="$HOME_DIR" PATH="$MVBIN:$BIN:$PATH" TMPDIR="$SCRATCH" FAKE_MODE=ok FAKE_UUID="$2" KILL_AT="$1" \
+    FAKE_ARGS="$ROOT/args" FAKE_DIR="$ROOT/dir" bash "$TARGET" add work <<<"y"; } >/dev/null 2>&1
+  KILLED_RC=$?
+  LEFT="$(staging_count)"
+  # The killed run could not delete its own scratch folders either; they are not what this case is about.
+  find "$SCRATCH" -mindepth 1 -delete
+}
+for at in before1:1:old after1:2:old after2:1:new; do
+  IFS=: read -r when left winner <<<"$at"
+  OLD_SUM="$(pair_sum work)"
+  killed_add "$when" "uuid-kill-$when"
+  list_now list
+  right=1
+  if [[ "$winner" == old ]]; then
+    if [[ "$(pair_sum work 2>/dev/null)" == "$OLD_SUM" ]]; then right=0; fi
+  elif [[ "$(uuid_of work)" == "uuid-kill-$when" ]]; then right=0; fi
+  if [[ $KILLED_RC -eq 137 ]] && [[ "$LEFT" == "$left" ]] && [[ $right -eq 0 ]] && [[ "$(staging_count)" == 0 ]] \
+    && [[ ! -e "$ACC/.refresh-lock" ]] && grep -q ' work$' <<<"$OUT" \
+    && [[ "$(grep -c "Restored account 'work'" <<<"$OUT")" == "$([[ $when == after1 ]] && echo 1 || echo 0)" ]]; then
+    pass "kill -9 at $when: the next command keeps the $winner login and leaves no token folder"
+  else fail "kill -9 $when (rc=$KILLED_RC left=$LEFT right=$right): $(ls -A "$ACC") $OUT"; fi
+done
+
+# 23. the sweep waits for a live save: with the lock held, nothing is touched
+sleep 60 &
+HOLDER=$!
+mkdir "$ACC/.refresh-lock" && echo "$HOLDER" >"$ACC/.refresh-lock/pid"
+mkdir "$ACC/.staging.work.AAAAAA" "$ACC/.staging.gone.BBBBBB.old"
+echo '{}' >"$ACC/.staging.gone.BBBBBB.old/credentials.json"
+list_now list
+HELD="$(staging_count)"
+kill "$HOLDER" 2>/dev/null; wait "$HOLDER" 2>/dev/null
+rm -rf "$ACC/.refresh-lock"
+if [[ $EXIT_CODE -eq 0 ]] && [[ "$HELD" == 2 ]] && [[ ! -e "$ACC/gone" ]]; then
+  pass "the sweep leaves a live save's folders alone while the refresh lock is held"
+else fail "sweep under a held lock (held=$HELD): $(ls -A "$ACC") $OUT"; fi
+
+# 24. a deleted account does not come back from a leftover
+rm -rf "$ACC/.staging.gone.BBBBBB.old"
+mkdir "$ACC/goner" && echo '{}' >"$ACC/goner/credentials.json"
+sleep 60 &
+HOLDER=$!
+mkdir "$ACC/.refresh-lock" && echo "$HOLDER" >"$ACC/.refresh-lock/pid"  # so delete's own sweep is skipped
+cp -r "$ACC/goner" "$ACC/.staging.goner.CCCCCC.old"
+OUT="$(HOME="$HOME_DIR" PATH="$BIN:$PATH" TMPDIR="$SCRATCH" bash "$TARGET" delete goner <<<"y" 2>&1)"
+kill "$HOLDER" 2>/dev/null; wait "$HOLDER" 2>/dev/null
+rm -rf "$ACC/.refresh-lock"
+list_now list
+if [[ ! -e "$ACC/goner" ]] && [[ "$(staging_count)" == 0 ]]; then
+  pass "delete takes the label's leftovers too, so no later sweep brings it back"
+else fail "deleted account came back: $(ls -A "$ACC") $OUT"; fi
+
+# 25. names without a label (ccswitch before 1.5.1), a broken .old, and a name that is not ours
+mkdir "$ACC/.staging.DDDDDD" "$ACC/.staging.EEEEEE.old" "$ACC/.staging.empty.FFFFFF.old" "$ACC/.staging.not-ours"
+list_now list
+if [[ ! -e "$ACC/.staging.DDDDDD" ]] && [[ -d "$ACC/.staging.EEEEEE.old" ]] && grep -q "Warning: $ACC/.staging.EEEEEE.old" <<<"$OUT" \
+  && [[ ! -e "$ACC/.staging.empty.FFFFFF.old" ]] && [[ ! -e "$ACC/empty" ]] && [[ -d "$ACC/.staging.not-ours" ]]; then
+  pass "an unlabelled .old is kept and named; a .old with no login is never restored; other names are left alone"
+else fail "sweep edge names: $(ls -A "$ACC") $OUT"; fi
+rm -rf "$ACC/.staging.EEEEEE.old" "$ACC/.staging.not-ours"
+
+# 26. two old snapshots for one missing label: the newest one is the login, whatever the suffix order
+for names in "AAAAAA ZZZZZZ" "ZZZZZZ AAAAAA"; do
+  read -r older newer <<<"$names"
+  mkdir "$ACC/.staging.pair.$older.old" "$ACC/.staging.pair.$newer.old"
+  echo '{"gen":1}' >"$ACC/.staging.pair.$older.old/credentials.json"
+  echo '{"gen":2}' >"$ACC/.staging.pair.$newer.old/credentials.json"
+  touch -t 202001010000 "$ACC/.staging.pair.$older.old"
+  list_now list
+  if [[ "$(jq -c .gen "$ACC/pair/credentials.json")" == 2 ]] && [[ "$(staging_count)" == 0 ]]; then
+    pass "two old snapshots ($names): the newest is restored"
+  else fail "two old snapshots ($names): $(cat "$ACC/pair/credentials.json") $(ls -A "$ACC")"; fi
+  rm -rf "$ACC/pair"
+done
+
+# 27. the label is there but its credentials are unreadable (power loss): the good old snapshot comes back
+mkdir "$ACC/torn" "$ACC/.staging.torn.AAAAAA.old"
+: >"$ACC/torn/credentials.json"
+echo '{"gen":1}' >"$ACC/.staging.torn.AAAAAA.old/credentials.json"
+list_now list
+if [[ "$(jq -c .gen "$ACC/torn/credentials.json")" == 1 ]] && [[ "$(staging_count)" == 0 ]]; then
+  pass "an unreadable new snapshot is replaced by the good old one"
+else fail "torn label: $(ls -A "$ACC" "$ACC/torn") $OUT"; fi
+rm -rf "$ACC/torn"
+
+# 28. a dangling link under the label's name: nothing is moved or deleted, no error text
+ln -s "$ROOT/nowhere" "$ACC/linked"
+mkdir "$ACC/.staging.linked.AAAAAA.old" && echo '{}' >"$ACC/.staging.linked.AAAAAA.old/credentials.json"
+list_now list
+if [[ $EXIT_CODE -eq 0 ]] && [[ -L "$ACC/linked" ]] && [[ -d "$ACC/.staging.linked.AAAAAA.old" ]] && ! grep -qi "mv:\|cannot" <<<"$OUT"; then
+  pass "a link under the label's name is left alone, with the old snapshot kept"
+else fail "dangling link: $(ls -A "$ACC") $OUT"; fi
+rm -rf "$ACC/linked" "$ACC/.staging.linked.AAAAAA.old"
+
+# 29. a dead lock that two processes find at once. The first one (rm shim) is slow between reading the dead pid and
+# removing the lock; meanwhile a save starts and works slowly (mv shim). The save must keep its lock and succeed.
+RACE="$ROOT/race"; RACC="$RACE/.claude/accounts"; mkdir -p "$RACC/.staging.other.AAAAAA.old" "$RACC/.refresh-lock" "$ROOT/slowrm" "$ROOT/slowmv"
+echo '{"claudeAiOauth":{"accessToken":"A","refreshToken":"R"}}' >"$RACE/.claude/.credentials.json"
+echo '{"oauthAccount":{"accountUuid":"race"}}' >"$RACE/.claude.json"
+sh -c 'exit 0' & DEAD=$!; wait "$DEAD"
+echo "$DEAD" >"$RACC/.refresh-lock/pid"
+printf '#!/usr/bin/env bash\n[[ "$*" == "-rf %s" ]] && [[ ! -e "%s" ]] && { : >"%s"; sleep 1.5; }\nexec %s "$@"\n' \
+  "$RACC/.refresh-lock" "$ROOT/rm.once" "$ROOT/rm.once" "$(command -v rm)" >"$ROOT/slowrm/rm"
+printf '#!/usr/bin/env bash\n[[ "$1" == *"/.staging.mine."* ]] && sleep 3\nexec %s "$@"\n' "$REAL_MV" >"$ROOT/slowmv/mv"
+chmod +x "$ROOT/slowrm/rm" "$ROOT/slowmv/mv"
+HOME="$RACE" PATH="$ROOT/slowrm:$PATH" bash "$TARGET" list >/dev/null 2>&1 &
+SLOW_PID=$!
+for _ in $(seq 1 50); do [[ -e "$ROOT/rm.once" ]] && break; sleep 0.1; done
+OUT="$(HOME="$RACE" PATH="$ROOT/slowmv:$PATH" bash "$TARGET" save mine 2>&1)"; EXIT_CODE=$?
+wait "$SLOW_PID"
+if [[ -e "$ROOT/rm.once" ]] && [[ $EXIT_CODE -eq 0 ]] && [[ -f "$RACC/mine/credentials.json" ]] \
+  && [[ ! -e "$RACC/.refresh-lock" ]] && [[ ! -e "$RACC/.refresh-lock.reclaim" ]]; then
+  pass "a dead lock found by two processes: the slower one never removes the other's new lock"
+else fail "lock reclaim race (exit=$EXIT_CODE): $OUT $(ls -A "$RACC")"; fi
+
+# 30. a process killed while it took over a dead lock leaves .reclaim behind: it is dropped by age, so nothing wedges
+mkdir "$RACC/.refresh-lock" "$RACC/.refresh-lock.reclaim"; echo "$DEAD" >"$RACC/.refresh-lock/pid"
+touch -t 202001010000 "$RACC/.refresh-lock.reclaim"
+OUT="$(HOME="$RACE" bash "$TARGET" save mine <<<"y" 2>&1)"; EXIT_CODE=$?
+if [[ $EXIT_CODE -eq 0 ]] && [[ ! -e "$RACC/.refresh-lock" ]] && [[ ! -e "$RACC/.refresh-lock.reclaim" ]]; then
+  pass "an old .reclaim leftover does not block the next save"
+else fail "old reclaim (exit=$EXIT_CODE): $OUT $(ls -A "$RACC")"; fi
+
 # 13. Ctrl-C during the login deletes the temp dir and saves nothing.
 # A bare `&` job ignores SIGINT, so start in a new session with the default
 # signal action and signal the whole group, as a terminal Ctrl-C does.

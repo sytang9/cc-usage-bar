@@ -170,6 +170,9 @@ If the account you log in to is already saved under another label (or is the
 live account), `add` says so and asks before it saves a second copy (default
 no; a no exits 1 with nothing saved). Re-adding over an existing label replaces it in one step: a cancelled or
 failed login leaves the old one as it was.
+If a save or add is killed outright (`kill -9`, power loss), the next ccswitch
+command removes the half-made copy of the login it left in `~/.claude/accounts/`,
+or puts the old login back if the kill fell in the middle of the replacement.
 `ccswitch save <label>` still snapshots whichever account is
 *currently logged in*.
 
