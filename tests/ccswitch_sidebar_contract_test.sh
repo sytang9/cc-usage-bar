@@ -69,7 +69,8 @@ answer() {
   local r5iso=null
   [[ "$4" == null ]] || r5iso="\"$(iso "$4")\""
   jq -cn --argjson p5 "$2" --argjson p7 "$3" --argjson r5 "$r5iso" --arg r7 "$(iso "$5")" \
-    '{five_hour: {utilization: $p5, resets_at: $r5}, seven_day: {utilization: $p7, resets_at: $r7}}' >"$CTL/$1.body"
+    '{five_hour: {utilization: $p5, resets_at: $r5}, seven_day: {utilization: $p7, resets_at: $r7},
+      limits: [{kind: "weekly_scoped", percent: ($p7 | floor), resets_at: $r7, scope_key: "fable"}]}' >"$CTL/$1.body"
   jq -cn --argjson p5 "$2" --argjson p7 "$3" --argjson r5 "$4" --argjson r7 "$5" '{p5: $p5, p7: $p7, r5: $r5, r7: $r7}'
 }
 

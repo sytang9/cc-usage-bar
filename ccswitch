@@ -12,7 +12,7 @@
 # Bumped by hand. ccswitch is copied into ~/.claude by install.sh, so an
 # installed copy cannot be traced back to the checkout it came from -- this is
 # the only way to ask one what it is.
-CCSWITCH_VERSION="1.4.0"
+CCSWITCH_VERSION="1.5.0"
 
 set -uo pipefail
 
@@ -903,6 +903,22 @@ parse_usage() {
   echo "${five_pct}|${week_pct}|${five_reset}|${week_reset}"
 }
 
+# parse_fable <json> -> compact JSON {fable_pct, fable_reset_epoch}, each null
+# when the plan has no Fable weekly limit. It is an entry of the response's
+# `limits` list (kind weekly_scoped, scope_key "fable"; seen live on
+# 2026-12-17), next to the all-models weekly limit; the older seven_day_<model>
+# fields are null. Never fails: no Fable number must not cost the row.
+parse_fable() {
+  local pct="" reset="" found
+  found="$(echo "$1" | jq -r '
+    [.limits[]? | objects | select(.kind == "weekly_scoped"
+        and (.scope_key == "fable" or ((.scope | objects | .model | objects | .display_name | strings | ascii_downcase) // "") == "fable"))
+      | select((.percent | type) == "number")]
+    | first // empty | "\(.percent)|\(.resets_at // "")"' 2>/dev/null)"
+  IFS='|' read -r pct reset <<<"$found"
+  jq -cn --argjson p "${pct:-null}" --argjson r "$(iso_to_epoch_or_null "$reset")" '{fable_pct: $p, fable_reset_epoch: $r}'
+}
+
 # parse_refresh <json> -> echoes "access_token|expires_in|refresh_token" on
 # success (refresh_token is empty-string when the response didn't rotate
 # it), or returns non-zero with no output on any schema mismatch. This is
@@ -1318,7 +1334,8 @@ fetch_and_cache_usage() {
   IFS='|' read -r p5 p7 p5reset p7reset <<<"$parsed"
   local new_cache
   new_cache="$(jq -n --argjson fa "$now" --argjson p5 "$p5" --argjson p7 "$p7" --argjson pr5 "$p5reset" --argjson pr7 "$p7reset" \
-    '{fetched_at: $fa, five_hour_pct: $p5, seven_day_pct: $p7, five_hour_reset_epoch: $pr5, seven_day_reset_epoch: $pr7, rate_limited_until: null}')"
+    --argjson fable "$(parse_fable "$HTTP_BODY")" \
+    '{fetched_at: $fa, five_hour_pct: $p5, seven_day_pct: $p7, five_hour_reset_epoch: $pr5, seven_day_reset_epoch: $pr7, rate_limited_until: null} + $fable')"
   write_usage_cache "$label" "$new_cache"
   append_usage_history "$label" "$now" "$p5" "$p7" "$p5reset" "$p7reset"
 
@@ -1815,8 +1832,8 @@ codex_json_state() {
 }
 
 # usage_json_document <rows> <login_health> <reason> <codex_state> -> prints the
-# `usage --json` document. <rows> is cmd_usage's "label|marker|state|p5|p7|r5|r7"
-# lines; <reason> empty means JSON null; <codex_state> empty means no Codex row.
+# `usage --json` document. <rows> is cmd_usage's
+# "label|marker|state|p5|p7|r5|r7|fable" lines; <reason> empty means JSON null; <codex_state> empty means no Codex row.
 # The numbers come from each account's .usage-cache AFTER the run, so a re-login
 # row still carries its last numbers and their fetched_at.
 usage_json_document() {
@@ -1834,6 +1851,8 @@ usage_json_document() {
         seven_day_pct: ($cache.seven_day_pct // null),
         five_hour_reset_epoch: ($cache.five_hour_reset_epoch // null),
         seven_day_reset_epoch: ($cache.seven_day_reset_epoch // null),
+        fable_pct: ($cache.fable_pct // null),
+        fable_reset_epoch: ($cache.fable_reset_epoch // null),
         fetched_at: ($cache.fetched_at // null)}')"$'\n'
   done <<<"$rows"
   # Read-only and never a switch target: no login verdict. Explicit fields only,
@@ -1958,7 +1977,7 @@ cmd_usage() {
   # Phase 3 (serial): assemble rows in label order, running the rare 401/403
   # refresh-and-retry. Order is the sorted label order saved_labels produces, so
   # output does not depend on which fetch finished first.
-  local rows="" next_lookup="" row fetch_result
+  local rows="" next_lookup="" row fetch_result fable has_fable=0
   for label in $labels; do
     state=""; marker=""; access=""; refresh=""; did_refresh=""   # see phase 2
     IFS='|' read -r state marker access refresh did_refresh <"$resolve_dir/$label"
@@ -1968,7 +1987,12 @@ cmd_usage() {
       fetch_result="$(cat "$fetch_dir/$label" 2>/dev/null)"
       row="$(finish_row "$label" "$marker" "$access" "$refresh" "$did_refresh" "$fetch_result")"
     fi
-    rows+="${row}"$'\n'
+    # The Fable percent comes from the cache the fetch just wrote or served.
+    fable=""
+    [[ "$row" == "${label}|${marker}|ok|"* ]] \
+      && fable="$(read_usage_cache "$label" | jq -r '.fable_pct | numbers' 2>/dev/null)"
+    [[ -n "$fable" ]] && has_fable=1
+    rows+="${row}|${fable}"$'\n'
     next_lookup+="$(echo "$row" | awk -F'|' '{print $1"|"$3"|"$4"|"$5"|"$6"|"$7"|"$2}')"$'\n'
   done
 
@@ -1989,24 +2013,28 @@ cmd_usage() {
     rows+="codex|  |${codex_row}"$'\n'
   fi
 
-  local header_text
-  header_text="$(printf '%-14s%-*s   %-*s   %-*s   %s' \
-    "  ACCOUNT" "$USAGE_CELL_WIDTH" "5H" "$USAGE_CELL_WIDTH" "WEEK" \
+  # The FABLE column (its own weekly limit) shows only when an account has one.
+  local header_text fable_header=""
+  [[ "$has_fable" == 1 ]] && fable_header="$(printf '%-*s   ' "$USAGE_CELL_WIDTH" "FABLE(wk)")"
+  header_text="$(printf '%-14s%-*s   %-*s   %s%-*s   %s' \
+    "  ACCOUNT" "$USAGE_CELL_WIDTH" "5H" "$USAGE_CELL_WIDTH" "WEEK" "$fable_header" \
     "$USAGE_RESET_WIDTH" "RESET(5h)" "RESET(wk)")"
   printf '%s\n' "$(usage_dim "$header_text")"
-  local marker state p5 p7 p5reset p7reset line s5 s7
-  while IFS='|' read -r label marker state p5 p7 p5reset p7reset; do
+  local marker state p5 p7 p5reset p7reset line s5 s7 sf
+  while IFS='|' read -r label marker state p5 p7 p5reset p7reset fable; do
     [[ -z "$label" ]] && continue
     # An ok row can lack one window (Codex only reports the windows a plan
     # has); that cell is a dash, not a 0% meter.
     s5="$state"; s7="$state"
     [[ "$state" == "ok" && -z "$p5" ]] && s5="dash"
     [[ "$state" == "ok" && -z "$p7" ]] && s7="dash"
+    sf=dash; [[ -n "$fable" ]] && sf=ok
     line="$(printf '%-14s' "${marker}${label}")"
     line+="$(render_usage_cell "$s5" "$p5")"
     line+="   "
     line+="$(render_usage_cell "$s7" "$p7")"
     line+="   "
+    [[ "$has_fable" == 1 ]] && line+="$(render_usage_cell "$sf" "$fable")   "
     line+="$(usage_reset_cell "$p5reset")"
     line+="   "
     line+="$(usage_reset_cell "$p7reset")"

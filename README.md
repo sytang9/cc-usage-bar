@@ -228,13 +228,15 @@ ccswitch usage [--no-switch] [--refresh] [--relaunch] [--json]
 ```
 
 Shows 5-hour and weekly usage for every saved account in one table, with each
-window's reset countdown, so you can decide where to switch before you do it:
+window's reset countdown, so you can decide where to switch before you do it.
+A `FABLE(wk)` column joins it when an account has the separate weekly limit for
+the Fable model:
 
 ```
-  ACCOUNT     5H                  WEEK                RESET(5h)   RESET(wk)
-* claude001   █▍··········  11%   ████········  33%   4h 11m      3d 21h
-  claude003   ············   0%   ████████████ 100%   —           10h 0m
-  shanyuan    █▌··········  12%   ▎···········   2%   1h 41m      1d 7h      <- resets soonest
+  ACCOUNT     5H                  WEEK                FABLE(wk)           RESET(5h)   RESET(wk)
+* claude001   █▍··········  11%   ████········  33%   ▍···········   3%   4h 11m      3d 21h
+  claude003   ············   0%   ████████████ 100%   ██████▉·····  58%   —           10h 0m
+  shanyuan    █▌··········  12%   ▎···········   2%   —                   1h 41m      1d 7h      <- resets soonest
 ```
 
 - The active account is starred; the account to switch to next is flagged. By
@@ -308,6 +310,7 @@ prompts and never switches. It runs the Codex step exactly as the table does
     { "label": "work", "provider": "claude", "active": true, "login": "ok", "state": "ok",
       "five_hour_pct": 23, "seven_day_pct": 64,
       "five_hour_reset_epoch": 1792515000, "seven_day_reset_epoch": 1792800000,
+      "fable_pct": 3, "fable_reset_epoch": 1792800000,
       "fetched_at": 1792499900 },
     { "label": "codex", "provider": "codex", "active": false, "login": null, "state": "ok",
       "five_hour_pct": null, "seven_day_pct": 3,
@@ -322,6 +325,9 @@ prompts and never switches. It runs the Codex step exactly as the table does
   at most one Codex row (`provider` `codex`). `active` is the `*` marker. Tell
   the rows apart by `provider`, not `label`: a Claude account may also be
   called `codex`.
+- `fable_pct`, `fable_reset_epoch`: the Fable model's own weekly limit, on
+  Claude rows only. `null` when the plan has none, or until the next fetch
+  after an update from ccswitch 1.4.0 or older.
 - `state`: the table's row state: `ok`, `dash`, `wait` or `relogin`.
 - The Codex row is there when a Codex login or its cache exists, even with no
   saved Claude account. It is read-only: `active` is always `false` and
@@ -382,8 +388,8 @@ bottom:
   are on. **Usage**: **Session (5hr)** and **Weekly (7 day)**, each bar in the
   theme's progress blue, or orange from 80% as in Claude Code's own view, with
   its percent and when it resets. **Last data** shows only when its data is
-  over 30 minutes old. For the full breakdown (per-model limits, what used
-  them), use **View details** in Claude Code's own Account & Usage section.
+  over 30 minutes old. **Fable (7 day)** joins them when the plan has that
+  separate weekly limit. For the full breakdown (what used them), use **View details** in Claude Code's own Account & Usage section.
 - **If you run out** — the best account to switch to: the lowest
   `max(5h, weekly)` among saved accounts with a working login, data under 15
   minutes old and both windows below 100%. **Switch** runs `ccswitch <label>`;
@@ -410,7 +416,13 @@ bottom:
   Each is checked against its own window only, never mixed: with 5h at 95 and
   weekly at 100, a 96% weekly window does not switch. The label then reads, for
   example, **Auto-switch at 5h 95% · weekly 100%**. The target must be under
-  both percents, so it never switches straight back. Among those, it takes
+  both percents, so it never switches straight back.
+  **Fable** has its own weekly limit: `claudeUsage.autoSwitchAtFable` (50 to
+  100; 0 = off, the default, because the sidebar cannot tell which model you
+  use) also switches when that limit reaches its percent, and only to an
+  account with room in all three. With it on, a 5h or weekly switch prefers
+  such an account too, but takes one without Fable room if there is no other.
+  Among the accounts with room, it takes
   the first in `claudeUsage.switchOrder`: `resetSoonest` (default; the weekly
   window that resets soonest, then the 5-hour one) or `mostHeadroom` (the rule
   before 1.15.0). Turning it on opens one confirmation dialog
@@ -531,8 +543,10 @@ To change it: edit `vscode/`, bump `version` in `vscode/package.json`, run
 - **The token-refresh host is best-effort, not confirmed.** If Anthropic
   moves it again, refreshes for that account will fail and its row shows
   `re-login` — re-run `ccswitch <label>` (or log in again) to fix it.
-- **No per-model split.** Claude Code doesn't expose separate usage for
-  Opus vs. Fable/Sonnet/Haiku — only aggregate 5-hour and weekly totals.
+- **Fable is the only per-model number.** The usage endpoint reports a separate
+  weekly limit for Fable (`limits`, kind `weekly_scoped`). Opus, Sonnet and
+  Haiku count only in the 5-hour and weekly totals. The status line does not
+  show the Fable number.
 - **Claude.ai subscription (OAuth) accounts only.** The bar's rate-limit
   rows populate after Claude Code's first API response in the session; until
   then they show the waiting message described above.

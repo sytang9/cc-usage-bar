@@ -49,6 +49,10 @@ for (const label of ['alpha', 'beta']) {
         assert.strictEqual(row(label).five_reset_epoch, w.r5);
         assert.strictEqual(row(label).week_reset_epoch, w.r7);
     });
+    check(`cache: readSnapshot gives ${label}'s Fable percent and reset (the stub sends floor(weekly))`, () => {
+        assert.strictEqual(row(label).fable_pct, Math.floor(w.p7));
+        assert.strictEqual(row(label).fable_reset_epoch, w.r7);
+    });
     check(`cache: readSnapshot gives ${label}'s fetched_at from the last run`, () => within(row(label).fetched_at, want.run2, 'fetched_at'));
 }
 check('cache: a re-login account (no fetch, no cache) reads as no data yet', () => {

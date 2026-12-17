@@ -48,7 +48,8 @@ function readSnapshot() {
         const c = readJson(path.join(ACCOUNTS, label, '.usage-cache')) || {};
         return { label, provider: 'claude', state: c.fetched_at ? 'ok' : 'no data yet', fetched_at: c.fetched_at ?? null,
             five_pct: c.five_hour_pct ?? null, week_pct: c.seven_day_pct ?? null,
-            five_reset_epoch: c.five_hour_reset_epoch ?? null, week_reset_epoch: c.seven_day_reset_epoch ?? null };
+            five_reset_epoch: c.five_hour_reset_epoch ?? null, week_reset_epoch: c.seven_day_reset_epoch ?? null,
+            fable_pct: c.fable_pct ?? null, fable_reset_epoch: c.fable_reset_epoch ?? null };  // null: no Fable limit, or an older ccswitch
     }), ...codexRows()] };
 }
 
@@ -156,7 +157,7 @@ function forecast(points, p, r, now) {
 // 0% would be a guess. A missing percent stays missing.
 function rolled(a, now) {
     const out = { ...a }, from = a.fetched_at;
-    for (const [p, r] of [['five_pct', 'five_reset_epoch'], ['week_pct', 'week_reset_epoch']]) {
+    for (const [p, r] of [['five_pct', 'five_reset_epoch'], ['week_pct', 'week_reset_epoch'], ['fable_pct', 'fable_reset_epoch']]) {
         if (from != null && out[p] != null && out[r] != null && out[r] <= now && from < out[r]) {
             out[p] = now - from < FRESH_SECS ? 0 : null;
             out[r] = null;
@@ -216,42 +217,56 @@ const ORDER_WHY = { resetSoonest: 'first in switch order: reset soonest', mostHe
 function capacity(u, ctx) {
     const seats = u.accounts.filter((a) => (a.provider || 'claude') === 'claude' && (a.five_pct != null || a.week_pct != null));
     const ranked = seats.filter((a) => qualifies(a, ctx)).sort(BY_ORDER[orderOf(ctx.order)](ctx.now));
-    // Shown as next ('If you run out', ⇄): the account auto-switch would take (under both auto-switch percents, ctx.at),
-    // else the first ranked. With the default percents (100/100) both are ranked[0].
-    const auto = ranked.find((a) => !overAt({ five: a.five_pct, week: a.week_pct }, ctx.at || FULL)), best = auto || ranked[0];
+    const pcts = Object.fromEntries(seats.map((a) => [a.label, { five: a.five_pct, week: a.week_pct, fable: a.fable_pct ?? null }]));
+    // Shown as next ('If you run out', ⇄): the account auto-switch would take (under the auto-switch percents, ctx.at),
+    // else the first ranked. With the default percents (100/100, Fable off) both are ranked[0].
+    const autoNext = pickTarget(ranked.map((a) => a.label), pcts, ctx.at || FULL, overAt(pcts[ctx.you], ctx.at || FULL));
+    const best = ranked.find((a) => a.label === autoNext) || ranked[0];
     const fresh = Object.fromEntries(seats.map((a) => [a.label, isFresh(a, ctx.now)]));
     return { you: ctx.you,
-        best: best ? { label: best.label, five: best.five_pct, week: best.week_pct } : null,
+        best: best ? { label: best.label, five: best.five_pct, week: best.week_pct, fable: best.fable_pct ?? null } : null,
         loads: Object.fromEntries(seats.map((a) => [a.label, loadOf(a)])), fresh,
-        pcts: Object.fromEntries(seats.map((a) => [a.label, { five: a.five_pct, week: a.week_pct }])),
+        pcts,
         ranked: ranked.map((a) => a.label),  // every switch target, in switch order
-        autoNext: auto ? auto.label : null,
+        autoNext,
         activeFresh: !!ctx.you && fresh[ctx.you] === true,
         activeSwitchFresh: !!ctx.you && seats.some((a) => a.label === ctx.you && isFresh(a, ctx.now, SWITCH_FRESH_SECS)) };
 }
 
-// Auto-switch percents, one per window, never mixed: { five, week }. FULL (100/100) switches only when full.
-const FULL = { five: 100, week: 100 };
-// The window that reached its own percent ('five' or 'week'), or null. A window with no data never counts.
-const overAt = (p, at) => !p ? null : p.five != null && p.five >= at.five ? 'five' : p.week != null && p.week >= at.week ? 'week' : null;
+// Auto-switch percents, one per window, never mixed: { five, week, fable }. FULL (100/100) switches only when full.
+// fable 0 = off: Claude Code's own weekly limit for the Fable model then never triggers a switch.
+const FULL = { five: 100, week: 100, fable: 0 };
+// The window that reached its own percent ('five', 'week' or 'fable'), or null. A window with no data never counts.
+const overAt = (p, at) => !p ? null : p.five != null && p.five >= at.five ? 'five' : p.week != null && p.week >= at.week ? 'week'
+    : at.fable && p.fable != null && p.fable >= at.fable ? 'fable' : null;
+const WINDOW = { five: '5h', week: 'weekly', fable: 'Fable' };
 
-// Auto-switch target: when the active account's 5h or weekly window has reached its own percent and its data is under
-// 15 min old, the first qualifying account in switch order that is under BOTH percents (else the next check would
-// switch straight back). Returns a label (ccswitch's rule) or null.
+// The first label in switch order that is under every percent (else the next check would switch straight back). With
+// the Fable percent on, that needs a known Fable number. If none has Fable room, the 5h and weekly triggers still move
+// to an account that other models can use; a Fable trigger stays, since the move would gain nothing.
+function pickTarget(ranked, pcts, at, trigger) {
+    const room = ranked.filter((l) => !overAt(pcts[l], { ...at, fable: 0 }));
+    const all = at.fable ? room.find((l) => pcts[l].fable != null && pcts[l].fable < at.fable) : room[0];
+    return all || (trigger === 'fable' ? null : room[0]) || null;
+}
+
+// Auto-switch target: when a window of the active account has reached its own percent and its data is under 15 min
+// old, pickTarget's account. Returns a label (ccswitch's rule) or null.
 function autoTarget(cap, at = FULL) {
-    if (!cap.you || !cap.activeSwitchFresh || !overAt(cap.pcts[cap.you], at)) return null;
-    const to = (cap.ranked || []).find((l) => !overAt(cap.pcts[l], at));
+    const trigger = cap.you && cap.activeSwitchFresh ? overAt(cap.pcts[cap.you], at) : null;
+    const to = trigger && pickTarget(cap.ranked || [], cap.pcts, at, trigger);
     return to && isLabel(to) ? to : null;
 }
 
 // One auto-switch percent setting: a whole percent from 50 to 100; anything else is 100 (switch only when full).
-const autoPct = (v) => Number.isInteger(v) && v >= 50 && v <= 100 ? v : 100;
+const autoPct = (v, other = 100) => Number.isInteger(v) && v >= 50 && v <= 100 ? v : other;
 function autoAt() {
     const c = vscode.workspace.getConfiguration('claudeUsage');
-    return { five: autoPct(c.get('autoSwitchAtFiveHour')), week: autoPct(c.get('autoSwitchAtWeekly')) };
+    return { five: autoPct(c.get('autoSwitchAtFiveHour')), week: autoPct(c.get('autoSwitchAtWeekly')), fable: autoPct(c.get('autoSwitchAtFable'), 0) };
 }
-// The panel's label: 'Auto-switch at 100%', or 'Auto-switch at 5h 95% · weekly 100%' when the two differ.
-const autoLabel = (at) => 'Auto-switch at ' + (at.five === at.week ? at.five + '%' : `5h ${at.five}% · weekly ${at.week}%`);
+// The panel's label: 'Auto-switch at 100%', or 'Auto-switch at 5h 95% · weekly 100%' when the two differ; plus
+// ' · Fable 95%' when that one is on.
+const autoLabel = (at) => 'Auto-switch at ' + (at.five === at.week ? at.five + '%' : `5h ${at.five}% · weekly ${at.week}%`) + (at.fable ? ` · Fable ${at.fable}%` : '');
 
 // Status bar: `● <you> <5h>%/<wk>% · ⇄ <next-best>`. ◷ marks data that is not fresh; $(sync) marks auto-switch on; $(refresh~spin), the reload button's icon, marks a fetch running.
 // Only the best qualifying account is named, so a stale or dead account is never counted as available.
@@ -290,6 +305,7 @@ function statusTooltip(cap, accounts, auto, now = Date.now() / 1000) {
             + (live(epoch) ? ' · resets ' + resetText(epoch) : '') + extra;
         const mark = (new Set(cap.relogin || [])).has(cap.you) ? ' · re-login' : age === 'no data' ? ' · no data' : age ? ` · data ${age}` : '';
         lines.push(row('5h', me && me.five_pct, me && me.five_reset_epoch, mark), row('Weekly', me && me.week_pct, me && me.week_reset_epoch, ''));
+        if (me && me.fable_pct != null) lines.push(row('Fable', me.fable_pct, me.fable_reset_epoch, ''));
     }
     const next = cap.best ? mdSafe(cap.best.label) : null, autoNext = cap.autoNext ? mdSafe(cap.autoNext) : null;
     lines.push(auto
@@ -352,9 +368,10 @@ function panelData(accounts, cap, { now, installed, auto, autoAt: at = FULL, tea
         ];
         const summary = icon === 'relogin' ? 'Re-login needed' : age(a) ? 'No recent data'
             : icon === 'full' ? (a.week_pct >= 100 ? full('Weekly', a.week_reset_epoch) : full('Session', a.five_reset_epoch))
-            : pctOr(a.five_pct) + ' · ' + pctOr(a.week_pct);
+            : pctOr(a.five_pct) + ' · ' + pctOr(a.week_pct) + (a.fable_pct == null ? '' : ' · Fable ' + pctOr(a.fable_pct));
         return { label: a.label, provider: a.provider || 'claude', icon, tip, summary, five: pct(a.five_pct), week: pct(a.week_pct),
-            fiveReset: reset(a.five_reset_epoch), weekReset: reset(a.week_reset_epoch), age: age(a), email: a.email || null, actions };
+            fiveReset: reset(a.five_reset_epoch), weekReset: reset(a.week_reset_epoch), age: age(a), email: a.email || null, actions,
+            fable: pct(a.fable_pct), fableReset: reset(a.fable_reset_epoch) };
     });
     const mine = list.find((a) => isClaude(a) && a.label === cap.you);
     // History view (only while its tab is shown): one block per Claude account with points, the active account first.
@@ -377,8 +394,9 @@ function panelData(accounts, cap, { now, installed, auto, autoAt: at = FULL, tea
         installed, auto, autoLabel: autoLabel(at), team, loginHealth: cap.loginHealth || 'unknown',
         active: mine ? { label: mine.label, email: mine.email || null, five: pct(mine.five_pct), week: pct(mine.week_pct),
             fiveReset: reset(mine.five_reset_epoch), weekReset: reset(mine.week_reset_epoch), age: age(mine),
+            fable: pct(mine.fable_pct), fableReset: reset(mine.fable_reset_epoch),
             fivePace: activePace('p5', 'r5'), weekPace: activePace('p7', 'r7') } : null,
-        next: cap.best ? { label: cap.best.label, five: pct(cap.best.five), week: pct(cap.best.week) } : null,
+        next: cap.best ? { label: cap.best.label, five: pct(cap.best.five), week: pct(cap.best.week), fable: pct(cap.best.fable) } : null,
         counts: { total: rows.length, saved: rows.filter((r) => r.provider === 'claude' && savedSet.has(r.label)).length,
             relogin: rows.filter((r) => r.icon === 'relogin').length, full: rows.filter((r) => r.icon === 'full').length },
         rows, history, now, histRange: Object.hasOwn(HIST_RANGES, histRange) ? histRange : 'auto',
@@ -388,7 +406,7 @@ function panelData(accounts, cap, { now, installed, auto, autoAt: at = FULL, tea
 // Turning auto-switch ON switches accounts with nobody watching, so it asks in a modal and records the yes in
 // globalState (state); auto-switch never acts without it. OFF needs no dialog. Returns true when the setting changed.
 const AUTO_DETAIL = 'Auto-switch changes the Claude Code account for every Claude Code session on this machine, without asking, '
-    + 'when the active account reaches 100% (5h or weekly), or the lower percents set in Auto Switch At Five Hour / Weekly. If it is already there, it switches right away. '
+    + 'when the active account reaches 100% (5h or weekly), or the lower percents set in Auto Switch At Five Hour / Weekly, or the Fable percent if Auto Switch At Fable is set. If it is already there, it switches right away. '
     + 'Open Claude Code tabs use the new account from their next message.';
 const CONSENT = 'claudeUsage.autoSwitchConsent';
 async function askAutoConsent(state) {
@@ -682,7 +700,7 @@ async function autoSwitchOnce(cap, state) {
         if (live.you !== from || !to) return { skip: 'moved' };
         writeAutoStamp(now);
         const p = live.pcts[from], w = overAt(p, at);
-        return { from, to, why: p.five >= 100 || p.week >= 100 ? 'full' : `at ${Math.round(p[w])}% (${w === 'five' ? '5h' : 'weekly'})`, r: await ccswitch([to]) };
+        return { from, to, why: p.five >= 100 || p.week >= 100 ? 'full' : `at ${Math.round(p[w])}% (${WINDOW[w]})`, r: await ccswitch([to]) };
     } finally { fs.rmSync(AUTO_LOCK, { recursive: true, force: true }); }
 }
 
