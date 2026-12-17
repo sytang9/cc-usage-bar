@@ -292,6 +292,8 @@ after the Claude accounts:
   (mode `600`, no token or account id) under the same 4-minute cache and
   429 backoff as the Claude rows.
 - No Codex login, or an API-key login, means no row and no other change.
+  A broken `auth.json`, or a ChatGPT login with no token in it, gives one
+  warning on stderr.
 - The row needs at least one saved Claude account: with none, `ccswitch usage`
   stops at "no saved accounts" before the Codex row.
 
