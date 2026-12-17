@@ -314,8 +314,10 @@ for at in before1:1:old after1:2:old after2:1:new; do
   OLD_SUM="$(pair_sum work)"
   killed_add "$when" "uuid-kill-$when"
   list_now list
-  if [[ "$winner" == old ]]; then [[ "$(pair_sum work 2>/dev/null)" == "$OLD_SUM" ]]; else [[ "$(uuid_of work)" == "uuid-kill-$when" ]]; fi
-  right=$?
+  right=1
+  if [[ "$winner" == old ]]; then
+    if [[ "$(pair_sum work 2>/dev/null)" == "$OLD_SUM" ]]; then right=0; fi
+  elif [[ "$(uuid_of work)" == "uuid-kill-$when" ]]; then right=0; fi
   if [[ $KILLED_RC -eq 137 ]] && [[ "$LEFT" == "$left" ]] && [[ $right -eq 0 ]] && [[ "$(staging_count)" == 0 ]] \
     && [[ ! -e "$ACC/.refresh-lock" ]] && grep -q ' work$' <<<"$OUT" \
     && [[ "$(grep -c "Restored account 'work'" <<<"$OUT")" == "$([[ $when == after1 ]] && echo 1 || echo 0)" ]]; then
