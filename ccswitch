@@ -12,7 +12,7 @@
 # Bumped by hand. ccswitch is copied into ~/.claude by install.sh, so an
 # installed copy cannot be traced back to the checkout it came from -- this is
 # the only way to ask one what it is.
-CCSWITCH_VERSION="1.5.0"
+CCSWITCH_VERSION="1.5.1"
 
 set -uo pipefail
 
@@ -590,7 +590,8 @@ write_account_snapshot() {
       exit 1
     fi
   fi
-  staging="$(mktemp -d "$ACCOUNTS_DIR/.staging.XXXXXX")" || {
+  # The label is in the name so sweep_stale_staging can put .old back under it.
+  staging="$(mktemp -d "$ACCOUNTS_DIR/.staging.$label.XXXXXX")" || {
     echo "Error: failed to create a staging directory in $ACCOUNTS_DIR; account '$label' not saved." >&2
     exit 1
   }
@@ -641,6 +642,49 @@ write_account_snapshot() {
   release_refresh_lock
 }
 
+# sweep_stale_staging: clear what a save or add killed with SIGKILL (or by power
+# loss) left in $ACCOUNTS_DIR, where no trap ran. Each leftover holds tokens.
+#   .staging.<label>.XXXXXX.old  the old snapshot. Label missing (the kill fell
+#                                between the two renames), or without a readable
+#                                credentials.json (power loss): move it back.
+#                                Else the new snapshot is in place: delete it.
+#                                With two for one label, the newest is the login.
+#   .staging.<label>.XXXXXX      a snapshot never swapped in: delete it.
+# .old goes first, so a missing label gets its old login back, as the trap does.
+# Only under the refresh lock: a live save holds it, so its folders are never
+# touched. With the lock busy, a later run sweeps. Never fails the command.
+# A ccswitch before 1.5.1 put no label in the name. Its staging folder is
+# deleted too, but its .old may be the only copy of a login: say so, keep it.
+STAGING_NAME_PATTERN='^\.staging\.(([A-Za-z0-9_-]+)\.)?[A-Za-z0-9]{6}$'
+sweep_stale_staging() {
+  local dir base label target found=0
+  for dir in "$ACCOUNTS_DIR"/.staging.*; do [[ -d "$dir" ]] && found=1; done
+  [[ "$found" == "1" ]] || return 0
+  acquire_refresh_lock 0 || return 0
+  while IFS= read -r dir; do
+    base="$(basename "$dir" .old)"
+    [[ -d "$dir" ]] && [[ "$base" =~ $STAGING_NAME_PATTERN ]] || continue
+    label="${BASH_REMATCH[2]:-}"
+    if [[ -z "$label" ]]; then
+      echo "Warning: $dir is an old saved login left by an interrupted save. If 'ccswitch list' shows all your accounts, delete that folder." >&2
+      continue
+    fi
+    target="$ACCOUNTS_DIR/$label"
+    if is_valid_json_object_file "$target/credentials.json" || ! is_valid_json_object_file "$dir/credentials.json"; then
+      rm -rf "$dir"
+    elif [[ ! -L "$target" ]] && { [[ -d "$target" ]] || [[ ! -e "$target" ]]; }; then
+      # (A link or a plain file under that name is not ours: both stay.)
+      rm -rf "$target"
+      mv "$dir" "$target" && echo "Restored account '$label' from an interrupted save." >&2
+    fi
+  done < <(ls -dt "$ACCOUNTS_DIR"/.staging.*.old 2>/dev/null)
+  for dir in "$ACCOUNTS_DIR"/.staging.*; do
+    [[ -d "$dir" ]] && [[ "$(basename "$dir")" =~ $STAGING_NAME_PATTERN ]] && rm -rf "$dir"
+  done
+  release_refresh_lock
+  return 0
+}
+
 cmd_list() {
   local labels
   labels="$(saved_labels)"
@@ -678,6 +722,8 @@ cmd_delete() {
 
   if confirm "Delete account '$label'?"; then
     rm -rf "$label_dir"
+    # Its leftovers too, or a later sweep would bring the deleted login back.
+    rm -rf "$ACCOUNTS_DIR/.staging.$label".??????.old
     echo "Deleted account '$label'."
   else
     echo "Aborted."
@@ -1084,17 +1130,27 @@ acquire_refresh_lock() {
     # Reclaim a lock whose owner is gone. A crash or SIGKILL runs no trap, and
     # a lock nobody holds would otherwise wedge refresh permanently. Reclaimed
     # at most once per call, so a losing race cannot spin here.
+    # One process at a time checks and removes, under a second mkdir lock: else
+    # two could read the same dead pid, and the slower one would then remove the
+    # new lock the faster one had just taken. A leftover of that second lock
+    # (killed in between) is dropped by age.
     # A lock with no pid is an owner killed between mkdir and the pid write.
     # Reclaim it only when old (find -mmin +1 rounds up: over about 2 min),
     # since a live owner writes its pid right after mkdir.
     if [[ "$reclaimed" == "0" ]]; then
-      reclaimed=1
-      holder="$(cat "$REFRESH_LOCK_DIR/pid" 2>/dev/null)"
-      if { [[ "$holder" =~ ^[0-9]+$ ]] && ! kill -0 "$holder" 2>/dev/null; } \
-        || { [[ -z "$holder" ]] \
-          && [[ -n "$(find "$REFRESH_LOCK_DIR" -maxdepth 0 -mmin "+$REFRESH_LOCK_ORPHAN_MINUTES" 2>/dev/null)" ]]; }; then
-        rm -rf "$REFRESH_LOCK_DIR"
-        continue
+      if mkdir "$REFRESH_LOCK_DIR.reclaim" 2>/dev/null; then
+        reclaimed=1
+        holder="$(cat "$REFRESH_LOCK_DIR/pid" 2>/dev/null)"
+        if { [[ "$holder" =~ ^[0-9]+$ ]] && ! kill -0 "$holder" 2>/dev/null; } \
+          || { [[ -z "$holder" ]] \
+            && [[ -n "$(find "$REFRESH_LOCK_DIR" -maxdepth 0 -mmin "+$REFRESH_LOCK_ORPHAN_MINUTES" 2>/dev/null)" ]]; }; then
+          rm -rf "$REFRESH_LOCK_DIR"
+          rmdir "$REFRESH_LOCK_DIR.reclaim" 2>/dev/null
+          continue
+        fi
+        rmdir "$REFRESH_LOCK_DIR.reclaim" 2>/dev/null
+      elif [[ -n "$(find "$REFRESH_LOCK_DIR.reclaim" -maxdepth 0 -mmin "+$REFRESH_LOCK_ORPHAN_MINUTES" 2>/dev/null)" ]]; then
+        rmdir "$REFRESH_LOCK_DIR.reclaim" 2>/dev/null
       fi
     fi
     [[ "$waited" -ge "$wait_max" ]] && return 1
@@ -2308,6 +2364,12 @@ EOF
 
 main() {
   local cmd="${1:-}"
+
+  # Before any command that reads or writes the saved accounts.
+  case "$cmd" in
+    help | version | schedule | refresh-* | -*) ;;
+    *) sweep_stale_staging ;;
+  esac
 
   case "$cmd" in
     save)
