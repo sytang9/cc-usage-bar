@@ -32,7 +32,8 @@ function active(a) {
     if (!a) return '<div class="kv"><span class="k">Not logged in to Claude Code</span></div>';
     return '<div class="grp">Account</div>' + kv('Nickname', esc(a.label)) + (a.email ? kv('Email', esc(a.email)) : '')
         + (a.age ? kv('Last data', esc(a.age)) : '')
-        + '<div class="grp">Usage</div>' + usage('Session (5hr)', a.five, a.fiveReset, a.fivePace) + usage('Weekly (7 day)', a.week, a.weekReset, a.weekPace);
+        + '<div class="grp">Usage</div>' + usage('Session (5hr)', a.five, a.fiveReset, a.fivePace) + usage('Weekly (7 day)', a.week, a.weekReset, a.weekPace)
+        + (num(a.fable) === null ? '' : usage('Fable (7 day)', a.fable, a.fableReset));  // its own weekly limit; not every plan has one
 }
 
 function nextLine(d) {
@@ -43,7 +44,7 @@ function nextLine(d) {
     if (!d.next) return '<div class="next"><div class="who d">No account to switch to</div></div>';
     const n = d.next;
     return '<div class="next">' + ci(ICON.switch, 'i-switch') + '<div class="who"><b>' + esc(n.label) + '</b>'
-        + '<div class="d">Session ' + pctText(n.five) + ' · Weekly ' + pctText(n.week) + '</div></div>'
+        + '<div class="d">Session ' + pctText(n.five) + ' · Weekly ' + pctText(n.week) + (num(n.fable) === null ? '' : ' · Fable&nbsp;' + pctText(n.fable)) + '</div></div>'
         + '<button class="btn" data-a="switch" data-l="' + esc(n.label) + '">Switch</button></div>';
 }
 
@@ -60,7 +61,8 @@ function row(r, open) {
         + (r.email ? kv('Email', esc(r.email)) : '')
         + (r.provider && r.provider !== 'claude' ? kv('Read-only', 'Codex usage, never a switch target') : '')
         + (r.age ? kv('Last data', esc(r.age))
-            : kv('Session (5hr)', use(r.five, r.fiveReset)) + kv('Weekly (7 day)', use(r.week, r.weekReset)))
+            : kv('Session (5hr)', use(r.five, r.fiveReset)) + kv('Weekly (7 day)', use(r.week, r.weekReset))
+                + (num(r.fable) === null ? '' : kv('Fable (7 day)', use(r.fable, r.fableReset))))
         + (r.actions.length ? '<div class="acts">' + r.actions.map((a) => '<button class="' + (a === 'switch' ? 'btn' : 'lnk') + '" data-a="' + a + '" data-l="' + l + '"'
             + (ACTION_TIP[a] ? ' title="' + ACTION_TIP[a] + '"' : '') + '>' + ACTION[a] + '</button>').join('') + '</div>' : '')
         + '</div>';
@@ -71,11 +73,11 @@ function row(r, open) {
 // keyboard users can read it (the tooltip is not reachable for them).
 function automation(d, ui) {
     const open = ui.automationOpen === true;
-    const label = esc(d.autoLabel || 'Auto-switch at 100%');  // built by the extension from the two percent settings
+    const label = esc(d.autoLabel || 'Auto-switch at 100%');  // built by the extension from the percent settings
     return section('automation', 'Automation', open, '<span class="r">' + (d.auto ? 'On' : 'Off') + '</span>')
         + (open ? '<div class="kv"><span>' + label + '</span>'
             + '<button class="tg' + (d.auto ? ' on' : '') + '" data-a="auto" role="switch" aria-checked="' + !!d.auto + '" aria-label="' + label + '"'
-            + ' title="When the active account reaches the percent set for its 5h or weekly window, switch to the next-best account (fresh data, working login, at most once per 10 min), without asking. Open Claude Code tabs use it from their next message."></button></div>'
+            + ' title="When the active account reaches the percent set for its 5h, weekly or Fable window, switch to the next-best account (fresh data, working login, at most once per 10 min), without asking. Open Claude Code tabs use it from their next message."></button></div>'
             + '<div class="note">Moves every new Claude Code session on this machine to the account in "If you run out". Asks once when you turn it on.</div>'
             + (d.schedule ? '<div class="kv"><span>Keep history when VS Code is closed</span>'
                 + '<button class="tg' + (d.schedule.on ? ' on' : '') + '" data-a="sched" role="switch" aria-checked="' + !!d.schedule.on + '" aria-label="Keep history when VS Code is closed"'

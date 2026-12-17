@@ -893,6 +893,53 @@ case27_json_two_accounts() {
   rm -rf "$home" "$ctl"
 }
 
+# Fable's own weekly limit (`limits`, kind weekly_scoped): a table column, the
+# cache and --json. acct_none has no such entry: a dash, null, and its row stays.
+case_fable() {
+  local home ctl fable_iso fable_epoch fable_limits bad_limits jout
+  home="$(new_home)"
+  ctl="$(new_ctl)"
+  fable_epoch=$(( $(date +%s) + 90000 ))
+  fable_iso="$(date -u -d "@$fable_epoch" +"%Y-%m-%dT%H:%M:%S+00:00")"
+  fable_limits="$(jq -cn --arg r "$fable_iso" '{limits: [
+    {kind: "session", percent: 20, scope: null},
+    {kind: "weekly_all", percent: 60, scope: null},
+    {kind: "weekly_scoped", percent: 91, resets_at: $r, scope_key: "other", scope: {model: {display_name: "Other"}}},
+    {kind: "weekly_scoped", percent: 57, resets_at: $r, scope: {model: {id: null, display_name: "Fable"}, surface: null}, scope_key: "fable"}]}')"
+  bad_limits='{"limits": [null, 3, {"kind": "weekly_scoped", "scope": "x", "scope_key": "fable", "percent": "57"}]}'
+  write_claude_json "$home" "UUID_FA"
+  write_live_credentials "$home" "REFRESH_FA" "TOK_FA" "$(future_ms)"
+  write_account_credentials "$home" "acct_fable" "REFRESH_FA" "TOK_FA" "$(future_ms)"
+  write_account_oauth "$home" "acct_fable" "UUID_FA"
+  write_account_credentials "$home" "acct_none" "REFRESH_FN" "TOK_FN" "$(future_ms)"
+  set_usage_response "$ctl" "TOK_FA" 200 "$(usage_body 20 60 | jq -c --argjson l "$fable_limits" '. + $l')"
+  set_usage_response "$ctl" "TOK_FN" 200 "$(usage_body 10 30 | jq -c --argjson l "$bad_limits" '. + $l')"
+
+  run_cc_json "$home" "$ctl"
+  jout="$OUT"
+  run_cc "$home" "$ctl" "" --no-switch   # served from the cache
+  if jq -e --argjson r "$fable_epoch" '.accounts[0].fable_pct == 57 and .accounts[0].fable_reset_epoch == $r
+      and .accounts[1].fable_pct == null and .accounts[1].fable_reset_epoch == null
+      and .accounts[1].state == "ok" and .accounts[1].seven_day_pct == 30' <<<"$jout" >/dev/null \
+    && printf '%s' "$OUT" | grep -q 'WEEK .*FABLE(wk) .*RESET(5h)' \
+    && printf '%s' "$OUT" | grep 'acct_fable' | grep -q ' 60%.* 57%' \
+    && printf '%s' "$OUT" | grep 'acct_none' | grep -q ' 30%.*—'; then
+    pass "case-fable Fable weekly limit in the table, the cache and --json; an account without one keeps its row"
+  else
+    fail "case-fable: $OUT / $jout"
+  fi
+
+  set_usage_response "$ctl" "TOK_FA" 200 "$(usage_body 20 60)"
+  run_cc "$home" "$ctl" "" --no-switch --refresh
+  if ! printf '%s' "$OUT" | grep -q FABLE \
+    && [[ "$(jq -c '[has("fable_pct"), .fable_pct]' "$home/.claude/accounts/acct_fable/.usage-cache")" == "[true,null]" ]]; then
+    pass "case-fable-none no account has the limit: no column, and the old number is cleared"
+  else
+    fail "case-fable-none: $OUT"
+  fi
+  rm -rf "$home" "$ctl"
+}
+
 case28_json_relogin_keeps_last_numbers() {
   local home ctl planted
   home="$(new_home)"
@@ -1808,6 +1855,7 @@ main() {
   case25_unknown_outcome_token_is_retired_not_replayed
   case26_lock_contention_is_transient_not_fatal
   case27_json_two_accounts
+  case_fable
   case28_json_relogin_keeps_last_numbers
   case28b_json_non_object_cache_keeps_account
   case29_history_live_fetch_appends_one_line
