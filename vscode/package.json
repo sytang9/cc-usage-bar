@@ -2,7 +2,7 @@
   "name": "claude-usage",
   "displayName": "Claude Usage (ccswitch)",
   "description": "All your ccswitch accounts in the sidebar: 5h/weekly usage, the next account to switch to, one-click switch, auto-switch",
-  "version": "1.18.0",
+  "version": "1.19.0",
   "icon": "logo.png",
   "publisher": "cc-usage-bar",
   "license": "MIT",
@@ -53,7 +53,8 @@
           "type": "boolean",
           "default": false,
           "scope": "machine",
-          "markdownDescription": "When the active account reaches 100% (5h or weekly), or the lower percents in `#claudeUsage.autoSwitchAtFiveHour#` / `#claudeUsage.autoSwitchAtWeekly#`, or the Fable percent in `#claudeUsage.autoSwitchAtFable#` if set, switch Claude Code to the next-best account via ccswitch, **without asking**. It applies to every Claude Code session on this machine, open or new, from its next message. Turning it on asks once in a dialog; if you tick it here or edit settings.json, the sidebar shows that dialog once, and No turns it off. Machine-scoped, so Settings Sync never carries it to another machine."
+          "order": 1,
+          "markdownDescription": "Switch to the next account **without asking** when the active one reaches 100% of its 5-hour or weekly limit. Applies to every Claude Code session on this machine. [Learn more](https://github.com/sytang9/cc-usage-bar#usage--the-vs-code-sidebar)"
         },
         "claudeUsage.autoSwitchAtFiveHour": {
           "type": "integer",
@@ -61,7 +62,8 @@
           "minimum": 50,
           "maximum": 100,
           "scope": "machine",
-          "markdownDescription": "Eager auto-switch: the percent of the 5-hour window at which `#claudeUsage.autoSwitch#` switches. 100 = only when that window is full. Set it lower, for example 95, to switch before the limit stops a running task; each account then keeps its last few percent of this window unused. Checked on its own, never mixed with the weekly percent. The target account must be under both percents."
+          "order": 2,
+          "markdownDescription": "Switch when the 5-hour limit reaches this percent. Lower it, for example to `95`, to switch before a running task is stopped. Only applies when `#claudeUsage.autoSwitch#` is on."
         },
         "claudeUsage.autoSwitchAtWeekly": {
           "type": "integer",
@@ -69,7 +71,8 @@
           "minimum": 50,
           "maximum": 100,
           "scope": "machine",
-          "markdownDescription": "Eager auto-switch: the percent of the weekly window at which `#claudeUsage.autoSwitch#` switches. 100 = only when that window is full. Set it lower, for example 95, to switch before the limit stops a running task; each account then keeps its last few percent of this window unused. Checked on its own, never mixed with the 5-hour percent. The target account must be under both percents."
+          "order": 3,
+          "markdownDescription": "Switch when the weekly limit reaches this percent. Lower it, for example to `95`, to switch before a running task is stopped. Only applies when `#claudeUsage.autoSwitch#` is on."
         },
         "claudeUsage.autoSwitchAtFable": {
           "type": "integer",
@@ -77,7 +80,8 @@
           "minimum": 0,
           "maximum": 100,
           "scope": "machine",
-          "markdownDescription": "Fable has its own weekly limit. The percent of it at which `#claudeUsage.autoSwitch#` switches: a whole number from 50 to 100. 0 = off (the default; so is any other value under 50), because the sidebar cannot tell which model you use. Turn it on if you work mostly with Fable. It switches to an account with room in its 5-hour, weekly and Fable limits; with no such account it stays. While it is on, a 5-hour or weekly switch also prefers an account with Fable room."
+          "order": 4,
+          "markdownDescription": "Also switch when Fable's own weekly limit reaches this percent, from `50` to `100`. `0` turns this off. Useful if you mostly use Fable. Only applies when `#claudeUsage.autoSwitch#` is on."
         },
         "claudeUsage.switchOrder": {
           "type": "string",
@@ -86,17 +90,23 @@
             "mostHeadroom"
           ],
           "default": "resetSoonest",
-          "enumDescriptions": [
-            "First the account whose weekly window resets soonest, then the one whose 5-hour window resets soonest. Room that a reset would wipe is used first. An account whose window has not started goes last.",
-            "First the account with the lowest load (the higher of its 5-hour and weekly percent). The rule before 1.15.0."
+          "enumItemLabels": [
+            "Resets soonest",
+            "Most headroom"
           ],
-          "markdownDescription": "Which account `#claudeUsage.autoSwitch#` switches to, and which one \"If you run out\" and the status bar name. Auto-switch takes the first account in this order that is under both auto-switch percents."
+          "enumDescriptions": [
+            "The account whose weekly limit resets soonest, so less of it goes unused.",
+            "The account with the lowest usage."
+          ],
+          "order": 5,
+          "description": "Which account to switch to first."
         },
         "claudeUsage.usageFile": {
           "type": "string",
           "default": "",
           "scope": "machine",
-          "description": "Leave empty to use ccswitch's own usage cache. Set to a team snapshot (CtrlA hub usage.json) to show shared seats instead."
+          "order": 6,
+          "description": "Path to a shared team usage file. Leave empty to show the accounts on this machine."
         }
       }
     }

@@ -44,6 +44,16 @@ run(async () => {
         assert.ok(!/skips/.test(p.markdownDescription), 'no door skips the dialog any more');
     });
 
+    await check('settings read well: a fixed order, short descriptions, a label per choice', () => {
+        const props = Object.entries(require('../../vscode/package.json').contributes.configuration.properties);
+        assert.deepStrictEqual(props.map(([, p]) => p.order), props.map((_, i) => i + 1), 'order follows the manifest');
+        for (const [k, p] of props) {
+            const text = (p.markdownDescription || p.description).replace(/\]\([^)]*\)/g, ']');  // a link's address is not shown
+            assert.ok(text.length <= 200, `${k}: ${text.length} characters; details belong in the README`);
+            for (const f of ['enumItemLabels', 'enumDescriptions']) if (p.enum) assert.strictEqual(p[f].length, p.enum.length, k);
+        }
+    });
+
     await check('the toggle command and the panel both go through setAutoSwitch', () => {
         const src = fs.readFileSync(file, 'utf8');
         assert.ok(!/update\('autoSwitch'/.test(src.replace(/async function setAutoSwitch[\s\S]*?\n}\n/, '')), 'one writer of the setting');
