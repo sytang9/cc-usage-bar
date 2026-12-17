@@ -8,6 +8,7 @@
 # endpoint, the refresh_token in the POST body. This lets each case dial in
 # exactly the HTTP status + body it wants without touching a real network.
 set -uo pipefail
+export CCSWITCH_AGY=""  # never run this machine's Antigravity CLI
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"

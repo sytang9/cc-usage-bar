@@ -59,7 +59,7 @@ function row(r, open) {
     const use = (p, reset) => pctText(p) + (reset ? ' · resets ' + esc(reset) : '');
     html += '<div class="det">'
         + (r.email ? kv('Email', esc(r.email)) : '')
-        + (r.provider && r.provider !== 'claude' ? kv('Read-only', 'Codex usage, never a switch target') : '')
+        + (r.source ? kv('Read-only', esc(r.source) + ' usage, never a switch target') : '')
         + (r.age ? kv('Last data', esc(r.age))
             : kv('Session (5hr)', use(r.five, r.fiveReset)) + kv('Weekly (7 day)', use(r.week, r.weekReset))
                 + (num(r.fable) === null ? '' : kv('Fable (7 day)', use(r.fable, r.fableReset))))

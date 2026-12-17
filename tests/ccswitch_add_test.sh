@@ -2,6 +2,7 @@
 # Test harness for `ccswitch add`. Fake HOME, fake `claude` on PATH; never
 # runs a real login and never touches the real ~/.claude*.
 set -uo pipefail
+export CCSWITCH_AGY=""  # never run this machine's Antigravity CLI
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TARGET="$(cd "$SCRIPT_DIR/.." && pwd)/ccswitch"

@@ -7,6 +7,7 @@
 #   `usage --json` stdout (usage_json_document)  -> parseUsageJson, mergeLogins, login_health
 # The expected values come from the stub API's answers, so a field renamed on either side fails here.
 set -uo pipefail
+export CCSWITCH_AGY=""  # never run this machine's Antigravity CLI
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"

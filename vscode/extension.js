@@ -21,6 +21,7 @@ const readJson = (f) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); }
 const emailOf = (label) => (readJson(path.join(ACCOUNTS, label, 'oauthAccount.json')) || {}).emailAddress || null;
 const savedLabels = () => { try { return fs.readdirSync(ACCOUNTS).filter((l) => isLabel(l) && saved(l)).sort(); } catch { return []; } };
 const isClaude = (a) => (a.provider || 'claude') === 'claude';
+const GEMINI_CACHE = path.join(ACCOUNTS, '.gemini-usage-cache');  // ccswitch's GEMINI_USAGE_CACHE_FILE
 const CODEX = process.env.CODEX_HOME || path.join(HOME, '.codex');  // ccswitch's ${CODEX_HOME:-~/.codex}
 
 // The saved account the live login belongs to (matched by email, like ccswitch's '*'); else the email's local part.
@@ -50,16 +51,15 @@ function readSnapshot() {
             five_pct: c.five_hour_pct ?? null, week_pct: c.seven_day_pct ?? null,
             five_reset_epoch: c.five_hour_reset_epoch ?? null, week_reset_epoch: c.seven_day_reset_epoch ?? null,
             fable_pct: c.fable_pct ?? null, fable_reset_epoch: c.fable_reset_epoch ?? null };  // null: no Fable limit, or an older ccswitch
-    }), ...codexRows()] };
+    }), ...readonlyRow('codex', path.join(CODEX, '.usage-cache'), path.join(CODEX, 'auth.json')), ...readonlyRow('gemini', GEMINI_CACHE)] };
 }
 
-// The read-only Codex row: ccswitch's Codex cache, which `ccswitch usage --json` (the 5-min health check) refreshes.
-// Shown when that cache or a Codex login exists; auth.json is only checked for existence, never read.
-function codexRows() {
-    const f = path.join(CODEX, '.usage-cache');
-    if (!fs.existsSync(f) && !fs.existsSync(path.join(CODEX, 'auth.json'))) return [];
+// A read-only row (Codex, Gemini): ccswitch's own cache for it, which `ccswitch usage --json` (the 5-min health check)
+// refreshes. Shown when that cache or the login file exists; the login file is only checked for existence, never read.
+function readonlyRow(provider, f, login) {
+    if (!fs.existsSync(f) && !(login && fs.existsSync(login))) return [];
     const c = readJson(f) || {};
-    return [{ label: 'codex', provider: 'codex', state: c.fetched_at ? 'ok' : 'no data yet', fetched_at: c.fetched_at || null,  // 0 = never fetched
+    return [{ label: provider, provider, state: c.fetched_at ? 'ok' : 'no data yet', fetched_at: c.fetched_at || null,  // 0 = never fetched
         five_pct: c.five_hour_pct ?? null, week_pct: c.seven_day_pct ?? null,
         five_reset_epoch: c.five_hour_reset_epoch ?? null, week_reset_epoch: c.seven_day_reset_epoch ?? null }];
 }
@@ -341,9 +341,11 @@ function readAccounts() {
 
 // What the panel shows, decided here so the webview only draws it. Every status is one icon with a fixed tooltip and
 // one grey summary ('82% · 74%', 'Weekly full · resets Thu', 'Re-login needed', 'No recent data').
-// An active account with no row (not saved, no data) gets one. A Codex row is read-only: a lock (or 'full'), no actions.
+// An active account with no row (not saved, no data) gets one. A Codex or Gemini row is read-only: a lock (or 'full'), no actions.
 const TIPS = { active: 'Active account', relogin: 'Needs re-login', full: 'A limit is at 100%', switch: 'You can switch here',
-    readonly: 'Codex (read-only)', '': '' };
+    '': '' };
+const SOURCE = { codex: 'Codex', gemini: 'Gemini' };  // the read-only rows' names; a team file may hold another provider
+const sourceOf = (provider) => Object.hasOwn(SOURCE, provider) ? SOURCE[provider] : 'Other';
 function panelData(accounts, cap, { now, installed, auto, autoAt: at = FULL, team = false, histRange = 'auto', historyOn = false }) {
     const savedSet = new Set(cap.saved || []), dead = new Set(cap.relogin || []);
     const ctx = { you: cap.you, isSaved: (l) => savedSet.has(l), relogin: dead, now };
@@ -359,7 +361,7 @@ function panelData(accounts, cap, { now, installed, auto, autoAt: at = FULL, tea
         const claude = isClaude(a), you = claude && a.label === cap.you;
         const icon = you ? 'active' : claude && dead.has(a.label) ? 'relogin' : (a.five_pct >= 100 || a.week_pct >= 100) ? 'full'
             : !claude ? 'readonly' : qualifies(a, ctx) ? 'switch' : '';
-        const tip = claude ? TIPS[icon] : TIPS.readonly + (icon === 'full' ? ' · ' + TIPS.full : '');
+        const tip = claude ? TIPS[icon] : `${sourceOf(a.provider)} (read-only)` + (icon === 'full' ? ' · ' + TIPS.full : '');
         const actions = !claude || !installed ? [] : [
             ...(you && !savedSet.has(a.label) ? ['save'] : []),
             ...(!you && !dead.has(a.label) ? ['switch'] : []),
@@ -369,7 +371,7 @@ function panelData(accounts, cap, { now, installed, auto, autoAt: at = FULL, tea
         const summary = icon === 'relogin' ? 'Re-login needed' : age(a) ? 'No recent data'
             : icon === 'full' ? (a.week_pct >= 100 ? full('Weekly', a.week_reset_epoch) : full('Session', a.five_reset_epoch))
             : pctOr(a.five_pct) + ' · ' + pctOr(a.week_pct) + (a.fable_pct == null ? '' : ' · Fable ' + pctOr(a.fable_pct));
-        return { label: a.label, provider: a.provider || 'claude', icon, tip, summary, five: pct(a.five_pct), week: pct(a.week_pct),
+        return { label: a.label, provider: a.provider || 'claude', source: claude ? null : sourceOf(a.provider), icon, tip, summary, five: pct(a.five_pct), week: pct(a.week_pct),
             fiveReset: reset(a.five_reset_epoch), weekReset: reset(a.week_reset_epoch), age: age(a), email: a.email || null, actions,
             fable: pct(a.fable_pct), fableReset: reset(a.fable_reset_epoch) };
     });

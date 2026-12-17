@@ -3,6 +3,7 @@
 # a temp file. The real crontab is never read or written: every run puts the
 # stub first on PATH, and the "no crontab" case uses a PATH without one.
 set -uo pipefail
+export CCSWITCH_AGY=""  # never run this machine's Antigravity CLI
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TARGET="$(cd "$SCRIPT_DIR/.." && pwd)/ccswitch"
@@ -122,7 +123,7 @@ if [[ $RC -ne 0 && "$OUT" == *"'schedule' is a reserved word"* ]]; then pass "'s
 
 # 11. unknown subcommand, version
 cc schedule bogus >/dev/null 2>&1; RC=$?
-if [[ $RC -eq 1 && "$(cc version)" == "ccswitch 1.5.1" ]]; then pass "unknown schedule command exits 1; version 1.5.1"; else fail "bogus rc=$RC"; fi
+if [[ $RC -eq 1 && "$(cc version)" == "ccswitch 1.6.0" ]]; then pass "unknown schedule command exits 1; version 1.6.0"; else fail "bogus rc=$RC"; fi
 
 # 12. the generated line really runs: cron's minimal env, stub curl, one saved account
 ACC="$HOME_DIR/.claude/accounts/work"

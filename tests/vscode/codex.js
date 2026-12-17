@@ -113,10 +113,10 @@ run(async () => {
 
     await check('codex: render escapes a Codex row too', () => {
         const bad = '<img src=x onerror="a()">';
-        const d = { ...pdFour(), rows: [{ label: bad, provider: 'codex', icon: 'readonly', tip: 'Codex (read-only)', summary: '<q>', five: 1, week: 1,
+        const d = { ...pdFour(), rows: [{ label: bad, provider: 'codex', source: '<src>', icon: 'readonly', tip: 'Codex (read-only)', summary: '<q>', five: 1, week: 1,
             fiveReset: '<s>', weekReset: null, age: null, email: null, actions: [] }] };
         const html = panel().render(d, ui({ openRow: bad }));
         assert.ok(html.includes('&lt;img') && !html.includes('<img src=x') && !html.includes('onerror="'));
-        assert.ok(!html.includes('<q>') && !html.includes('<s>') && html.includes('&lt;q&gt;') && html.includes('&lt;s&gt;'));
+        assert.ok(!html.includes('<q>') && !html.includes('<s>') && !html.includes('<src>') && html.includes('&lt;q&gt;') && html.includes('&lt;s&gt;'));
     });
 });

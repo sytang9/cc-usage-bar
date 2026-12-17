@@ -300,6 +300,29 @@ after the Claude accounts:
 - The row needs at least one saved Claude account: with none, `ccswitch usage`
   stops at "no saved accounts" before the Codex row.
 
+### The Gemini row
+
+If Google's [Antigravity CLI](https://antigravity.google/docs/cli/getting-started/)
+(`agy`, 1.5.22 or newer) is installed and signed in with a Google account, the
+table gets a last row, `gemini`. (Gemini CLI itself no longer serves free, Pro
+and Ultra logins; Antigravity CLI replaced it.)
+
+- **Read-only, through Google's own command.** ccswitch runs
+  `agy usage --json`. It never reads or sends agy's login: Google's terms forbid
+  other tools to use it and allow running `agy` headless. The run starts no
+  model, no browser and no self-update.
+- It shows the limits all Gemini models share, as percent **used** (`agy` reports
+  percent left). Limits for other groups, such as the Claude and GPT models or a
+  Gemini model with its own quota, are not shown: run `agy usage` for those.
+- Never a switch target. Cached for 4 minutes in
+  `~/.claude/accounts/.gemini-usage-cache` (numbers only). A failure, or no
+  answer in 20 s, shows `—`.
+- No `agy`, signed out, or a Gemini API key login (which has no such quota)
+  means no row. `CCSWITCH_AGY=/path/to/agy` names another binary;
+  `CCSWITCH_AGY=` (empty) turns the row off.
+- **Not yet checked on a live account.** Google documents the command but not its
+  JSON; the parser follows public samples. An unknown shape shows `—`.
+
 ### Machine-readable usage
 
 `ccswitch usage --json [--refresh]` prints one JSON document on stdout and
@@ -327,7 +350,7 @@ prompts and never switches. It runs the Codex step exactly as the table does
   judge dead logins; `login_health_reason` says why: `node-missing`,
   `node-too-old`, `refresh-paused` or `refresh-lock-busy` (else `null`).
 - `accounts`: saved Claude accounts (`provider` `claude`) in label order, then
-  at most one Codex row (`provider` `codex`). `active` is the `*` marker. Tell
+  at most one Codex row (`provider` `codex`) and one Gemini row (`gemini`). `active` is the `*` marker. Tell
   the rows apart by `provider`, not `label`: a Claude account may also be
   called `codex`.
 - `fable_pct`, `fable_reset_epoch`: the Fable model's own weekly limit, on
@@ -339,6 +362,7 @@ prompts and never switches. It runs the Codex step exactly as the table does
   `login` is always `null`. Its `state` is `ok`, `dash`, `wait`, `expired`, or
   `no-login` (no usable Codex login, numbers from the last cache). Its numbers
   come from the Codex cache after the run; no token or account id is printed.
+  The Gemini row follows the same rules (`ok`, `dash` or `no-login`).
 - `login`: `ok` when `state` is `ok`; `re-login` when `state` is `relogin` and
   `login_health` is `known`; otherwise `unknown`. `re-login` means the refresh
   attempt failed, not proof of a dead login: an offline run (no network, 5xx)
@@ -412,6 +436,8 @@ bottom:
   times, `No recent data` when its numbers are over 30 minutes old, and no
   actions. It is never a switch target, never in **If you run out**, never
   counted as saved and never in the status bar's `⇄`.
+  A `gemini` row does the same for Antigravity CLI (tooltip `Gemini (read-only)`),
+  once ccswitch has fetched its numbers.
 - **Automation** — collapsed by default; the header says **On** or **Off**.
   **Auto-switch at 100%** (off by default): when
   the active account reaches 100% (5h or weekly), switch to the account in **If
@@ -489,7 +515,7 @@ text) is in VS Code's storage for this extension.
 | `arrow-swap` | you can switch here |
 | `circle-slash` | a limit is at 100% |
 | `warning` | needs re-login |
-| `lock` | Codex, read-only |
+| `lock` | Codex or Gemini, read-only |
 
 Each icon has a tooltip. The icons are [Codicons](https://github.com/microsoft/vscode-codicons)
 by Microsoft (font CC BY 4.0, CSS MIT), vendored with their licences in

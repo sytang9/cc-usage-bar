@@ -12,7 +12,7 @@
 # Bumped by hand. ccswitch is copied into ~/.claude by install.sh, so an
 # installed copy cannot be traced back to the checkout it came from -- this is
 # the only way to ask one what it is.
-CCSWITCH_VERSION="1.5.1"
+CCSWITCH_VERSION="1.6.0"
 
 set -uo pipefail
 
@@ -1503,17 +1503,18 @@ parse_codex_usage() {
   ' 2>/dev/null
 }
 
-# read_codex_usage_cache -> cache JSON object, or "{}" if missing/corrupt.
-read_codex_usage_cache() {
+# read_readonly_cache <file> -> a read-only row's cache JSON object (Codex,
+# Gemini), or "{}" if missing/corrupt.
+read_readonly_cache() {
   local content
-  content="$(cat "$CODEX_USAGE_CACHE_FILE" 2>/dev/null)"
+  content="$(cat "$1" 2>/dev/null)"
   echo "$content" | jq -e 'type == "object"' >/dev/null 2>&1 && echo "$content" || echo "{}"
 }
 
-# codex_cache_row <cache_json> <fallback_state> -> "ok|p5|p7|r5|r7" when the
+# readonly_cache_row <cache_json> <fallback_state> -> "ok|p5|p7|r5|r7" when the
 # cache holds a successful fetch, else "<fallback_state>||||". A null window
 # comes out empty and renders as a dash.
-codex_cache_row() {
+readonly_cache_row() {
   echo "$1" | jq -r --arg fb "$2" '
     if ((.fetched_at | numbers) // 0) > 0
     then ["ok", .five_hour_pct, .seven_day_pct, .five_hour_reset_epoch, .seven_day_reset_epoch]
@@ -1538,17 +1539,17 @@ codex_usage_row() {
 
   local now cache rate_limited_until fetched_at
   now="$(date +%s)"
-  cache="$(read_codex_usage_cache)"
+  cache="$(read_readonly_cache "$CODEX_USAGE_CACHE_FILE")"
   rate_limited_until="$(echo "$cache" | jq -r '.rate_limited_until | numbers')"
   fetched_at="$(echo "$cache" | jq -r '.fetched_at | numbers')"
 
   if [[ -n "$rate_limited_until" ]] && (( now < rate_limited_until )); then
-    codex_cache_row "$cache" wait
+    readonly_cache_row "$cache" wait
     return 0
   fi
   if [[ "$bypass_cache" != "1" ]] && [[ -n "$fetched_at" ]] && (( fetched_at > 0 )) \
     && (( now - fetched_at < USAGE_CACHE_TTL_SECONDS )); then
-    codex_cache_row "$cache" dash
+    readonly_cache_row "$cache" dash
     return 0
   fi
 
@@ -1562,7 +1563,7 @@ codex_usage_row() {
         '{fetched_at: 0, five_hour_pct: null, seven_day_pct: null, five_hour_reset_epoch: null,
           seven_day_reset_epoch: null, plan_type: null} + . + {rate_limited_until: $rl}')"
       write_cache "$CODEX_USAGE_CACHE_FILE" "$new_cache"
-      codex_cache_row "$new_cache" wait
+      readonly_cache_row "$new_cache" wait
       ;;
     # Only 401 means the login expired. A 403 can be a Cloudflare challenge or
     # a rejected header, where "run codex" is the wrong advice: show a dash.
@@ -1574,10 +1575,136 @@ codex_usage_row() {
       fi
       new_cache="$(echo "$parsed" | jq -c --argjson fa "$now" '{fetched_at: $fa} + . + {rate_limited_until: null}')"
       write_cache "$CODEX_USAGE_CACHE_FILE" "$new_cache"
-      codex_cache_row "$new_cache" dash
+      readonly_cache_row "$new_cache" dash
       ;;
     *) echo "dash||||" ;;
   esac
+}
+
+# --- Gemini (Antigravity plan) usage: one read-only extra row -----------------
+# Read with Google's own command, `agy usage --json` (Antigravity CLI 1.5.22+,
+# https://antigravity.google/docs/cli/commands/usage/), which uses agy's own
+# login. ccswitch never reads that login: Google's terms forbid other tools to
+# use Antigravity's tokens directly, and allow running the CLI headless.
+# Google documents the command, not the JSON; the shape below comes from public
+# samples (2026-12) and has NOT been checked against a live signed-in account.
+# Single account; never a switch target. $CCSWITCH_AGY names the binary; set it
+# to the empty string to turn the row off.
+GEMINI_USAGE_CACHE_FILE="$ACCOUNTS_DIR/.gemini-usage-cache"
+GEMINI_USAGE_MAX_TIME_SECONDS=20
+
+# find_agy -> the agy binary, or non-zero. ~/.local/bin is where Google's
+# installer puts it; cron's and VS Code's PATH often lack that folder.
+find_agy() {
+  if [[ -n "${CCSWITCH_AGY+set}" ]]; then
+    # run_agy changes folder, so a relative path is made absolute here.
+    case "$CCSWITCH_AGY" in
+      "") return 1 ;;
+      /*) echo "$CCSWITCH_AGY" ;;
+      */*) echo "$PWD/$CCSWITCH_AGY" ;;
+      *) command -v "$CCSWITCH_AGY" 2>/dev/null ;;
+    esac
+    return
+  fi
+  command -v agy 2>/dev/null && return 0
+  [[ -x "$HOME/.local/bin/agy" ]] && echo "$HOME/.local/bin/agy"
+}
+
+# run_agy <agy> <args...> -> agy's exit status, its output in agy.out and agy.err
+# in our scratch dir. No stdin, no self-update, no browser, and its log in the
+# scratch dir too (by default it leaves a new 10 KB file in ~/.gemini per run).
+# The Claude rows wait for this, so it must end: files, not a pipe (a child agy
+# leaves behind would hold a pipe open), and our own time limit (macOS has no
+# `timeout`).
+run_agy() {
+  local agy="$1" pid ticks=0
+  shift
+  (cd "$CCSWITCH_TMPDIR" && AGY_CLI_DISABLE_AUTO_UPDATE=true BROWSER=false \
+    exec "$agy" --log-file "$CCSWITCH_TMPDIR/agy.log" "$@") \
+    </dev/null >"$CCSWITCH_TMPDIR/agy.out" 2>"$CCSWITCH_TMPDIR/agy.err" &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    if (( ticks >= GEMINI_USAGE_MAX_TIME_SECONDS * 10 )); then
+      kill -KILL "$pid" 2>/dev/null
+      break
+    fi
+    sleep 0.1
+    ticks=$((ticks + 1))
+  done
+  wait "$pid" 2>/dev/null
+}
+
+# agy_has_usage <version>: 1.5.22 or newer. An older agy has no `usage` command
+# and could take the word as a prompt, so it is never asked.
+agy_has_usage() {
+  [[ "$1" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]] || return 1
+  (( BASH_REMATCH[1] * 1000000 + BASH_REMATCH[2] * 1000 + BASH_REMATCH[3] >= 1005022 ))
+}
+
+# parse_gemini_usage <json> -> compact JSON {five_hour_pct, seven_day_pct,
+# five_hour_reset_epoch, seven_day_reset_epoch}, each possibly null; non-zero
+# with no output when the report is not a success or has no known window. The
+# ONLY function that knows agy's field names. It reads only the "Gemini
+# Models" group: another group (Claude and GPT models, one Gemini model with its
+# own limit) must not pass for it. agy gives the part LEFT (0..1); we store the percent used.
+parse_gemini_usage() {
+  local found p5 p7 iso5 iso7 r5 r7
+  found="$(echo "$1" | jq -er '
+    def used: .remaining_fraction | numbers | ((1 - .) * 1000 | round) / 10 | if . < 0 then 0 elif . > 100 then 100 else . end;
+    select(.status == "SUCCESS" and .command.name == "usage")
+    | [.command.data.groups[]? | objects | select(((.name | strings | ascii_downcase) // "") == "gemini models")]
+    | first // empty
+    | [.buckets[]? | objects | select(.disabled != true)] as $b
+    | ([$b[] | select(.window == "5h") | {p: used, r: ((.reset_time | strings) // "")}] | first) as $f
+    | ([$b[] | select(.window == "weekly") | {p: used, r: ((.reset_time | strings) // "")}] | first) as $w
+    | if $f == null and $w == null then empty else "\($f.p)|\($w.p)|\($f.r // "")|\($w.r // "")" end' 2>/dev/null)" || return 1
+  IFS='|' read -r p5 p7 iso5 iso7 <<<"$found"
+  r5="$(iso_to_epoch_or_null "$iso5")"; r7="$(iso_to_epoch_or_null "$iso7")"
+  # A window that has not started has a reset time of 1970 or year 1.
+  [[ "$r5" =~ ^[1-9][0-9]*$ ]] || r5=null
+  [[ "$r7" =~ ^[1-9][0-9]*$ ]] || r7=null
+  jq -cn --argjson p5 "$p5" --argjson p7 "$p7" --argjson r5 "$r5" --argjson r7 "$r7" \
+    '{five_hour_pct: $p5, seven_day_pct: $p7, five_hour_reset_epoch: $r5, seven_day_reset_epoch: $r7}'
+}
+
+# gemini_usage_row <bypass_cache: 0|1> -> "state|p5|p7|r5|r7" (state: ok, dash),
+# or non-zero with no output when there is nothing to show: no agy, an agy
+# without the command, signed out, or an API-key login (which has no quota).
+gemini_usage_row() {
+  local bypass_cache="$1" agy version cache fetched_at now parsed new_cache
+  # Turned off: the last numbers go too, or --json and the sidebar keep the row.
+  [[ "${CCSWITCH_AGY-unset}" == "" ]] && rm -f "$GEMINI_USAGE_CACHE_FILE"
+  agy="$(find_agy)" || return 1
+  now="$(date +%s)"
+  cache="$(read_readonly_cache "$GEMINI_USAGE_CACHE_FILE")"
+  fetched_at="$(echo "$cache" | jq -r '.fetched_at | numbers')"
+  if [[ "$bypass_cache" != "1" ]] && [[ "$fetched_at" =~ ^[0-9]+$ ]] \
+    && (( now - fetched_at < USAGE_CACHE_TTL_SECONDS )); then
+    readonly_cache_row "$cache" dash
+    return 0
+  fi
+
+  run_agy "$agy" --version || return 1
+  version="$(cat "$CCSWITCH_TMPDIR/agy.out")"
+  if ! agy_has_usage "$version"; then
+    [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]] \
+      && echo "Warning: agy ${BASH_REMATCH[0]} cannot report usage; no Gemini row. Run: agy update" >&2
+    return 1
+  fi
+
+  if ! run_agy "$agy" usage --json; then
+    grep -qiE 'sign in|api key' "$CCSWITCH_TMPDIR/agy.err" && return 1
+    echo "dash||||"
+    return 0
+  fi
+  if ! parsed="$(parse_gemini_usage "$(cat "$CCSWITCH_TMPDIR/agy.out")")"; then
+    echo "dash||||"
+    return 0
+  fi
+  new_cache="$(echo "$parsed" | jq -c --argjson fa "$now" '{fetched_at: $fa} + .')"
+  mkdir -p "$ACCOUNTS_DIR"
+  write_cache "$GEMINI_USAGE_CACHE_FILE" "$new_cache"
+  readonly_cache_row "$new_cache" dash
 }
 
 # --- meter rendering (mirrors statusline-usage.sh's aesthetic: eighth-block
@@ -1910,13 +2037,37 @@ codex_json_state() {
   echo no-login
 }
 
-# usage_json_document <rows> <login_health> <reason> <codex_state> -> prints the
+# gemini_json_state -> the Gemini row's state, by codex_json_state's rules.
+gemini_json_state() {
+  local row
+  if row="$(gemini_usage_row "$USAGE_BYPASS_CACHE")"; then
+    echo "${row%%|*}"
+    return 0
+  fi
+  [[ -f "$GEMINI_USAGE_CACHE_FILE" ]] || return 1
+  echo no-login
+}
+
+# readonly_json_row <label> <state> <cache_file> -> a read-only row's object for
+# `usage --json`. Never a switch target: no login verdict. Explicit fields only,
+# so nothing else from the cache reaches the output; fetched_at 0 is the Codex
+# 429 path's "never fetched".
+readonly_json_row() {
+  read_readonly_cache "$3" | jq -c --arg label "$1" --arg state "$2" \
+    '{label: $label, provider: $label, active: false, login: null, state: $state,
+      five_hour_pct: (.five_hour_pct // null), seven_day_pct: (.seven_day_pct // null),
+      five_hour_reset_epoch: (.five_hour_reset_epoch // null),
+      seven_day_reset_epoch: (.seven_day_reset_epoch // null),
+      fetched_at: ((.fetched_at | numbers | select(. > 0)) // null)}'
+}
+
+# usage_json_document <rows> <login_health> <reason> <codex_state> <gemini_state> -> prints the
 # `usage --json` document. <rows> is cmd_usage's
-# "label|marker|state|p5|p7|r5|r7|fable" lines; <reason> empty means JSON null; <codex_state> empty means no Codex row.
+# "label|marker|state|p5|p7|r5|r7|fable" lines; <reason> empty means JSON null; an empty <codex_state> or <gemini_state> means no such row.
 # The numbers come from each account's .usage-cache AFTER the run, so a re-login
 # row still carries its last numbers and their fetched_at.
 usage_json_document() {
-  local rows="$1" login_health="$2" reason="$3" codex_state="$4"
+  local rows="$1" login_health="$2" reason="$3" codex_state="$4" gemini_state="$5"
   local label marker state login active objs=""
   while IFS='|' read -r label marker state _ _ _ _; do
     [[ -z "$label" ]] && continue
@@ -1934,17 +2085,8 @@ usage_json_document() {
         fable_reset_epoch: ($cache.fable_reset_epoch // null),
         fetched_at: ($cache.fetched_at // null)}')"$'\n'
   done <<<"$rows"
-  # Read-only and never a switch target: no login verdict. Explicit fields only,
-  # so nothing else from the cache reaches the output; fetched_at 0 is the 429
-  # path's "never fetched".
-  if [[ -n "$codex_state" ]]; then
-    objs+="$(read_codex_usage_cache | jq -c --arg state "$codex_state" \
-      '{label: "codex", provider: "codex", active: false, login: null, state: $state,
-        five_hour_pct: (.five_hour_pct // null), seven_day_pct: (.seven_day_pct // null),
-        five_hour_reset_epoch: (.five_hour_reset_epoch // null),
-        seven_day_reset_epoch: (.seven_day_reset_epoch // null),
-        fetched_at: ((.fetched_at | numbers | select(. > 0)) // null)}')"$'\n'
-  fi
+  [[ -n "$codex_state" ]] && objs+="$(readonly_json_row codex "$codex_state" "$CODEX_USAGE_CACHE_FILE")"$'\n'
+  [[ -n "$gemini_state" ]] && objs+="$(readonly_json_row gemini "$gemini_state" "$GEMINI_USAGE_CACHE_FILE")"$'\n'
   printf '%s' "$objs" | jq -s --arg health "$login_health" --arg reason "$reason" --argjson now "$(date +%s)" \
     '{schema: 1, generated_at: $now, login_health: $health,
       login_health_reason: (if $reason == "" then null else $reason end), accounts: .}'
@@ -1972,7 +2114,7 @@ cmd_usage() {
   labels="$(saved_labels)"
   if [[ -z "$labels" ]]; then
     if [[ "$json" == "1" ]]; then
-      usage_json_document "" "$login_health" "$reason" "$(codex_json_state)"
+      usage_json_document "" "$login_health" "$reason" "$(codex_json_state)" "$(gemini_json_state)"
       return 0
     fi
     echo "no saved accounts -- run: ccswitch save <label>"
@@ -2078,18 +2220,21 @@ cmd_usage() {
   local next_label
   next_label="$(echo "$next_lookup" | find_next_label)"
 
-  # --json stops here with the Codex row added after the next-account pick: no
+  # --json stops here with the Codex and Gemini rows added after the next-account pick: no
   # table, no prompt.
   if [[ "$json" == "1" ]]; then
-    usage_json_document "$rows" "$login_health" "$reason" "$(codex_json_state)"
+    usage_json_document "$rows" "$login_health" "$reason" "$(codex_json_state)" "$(gemini_json_state)"
     return 0
   fi
 
-  # The Codex row joins AFTER the next-account pick and the switch prompt only
-  # accepts saved Claude labels, so it is never offered as a switch target.
-  local codex_row
+  # The read-only rows join AFTER the next-account pick and the switch prompt
+  # only accepts saved Claude labels, so neither is ever a switch target.
+  local codex_row gemini_row
   if codex_row="$(codex_usage_row "$USAGE_BYPASS_CACHE")"; then
     rows+="codex|  |${codex_row}||codex"$'\n'
+  fi
+  if gemini_row="$(gemini_usage_row "$USAGE_BYPASS_CACHE")"; then
+    rows+="gemini|  |${gemini_row}||gemini"$'\n'
   fi
 
   # The FABLE column (its own weekly limit) shows only when an account has one.
@@ -2101,7 +2246,7 @@ cmd_usage() {
   printf '%s\n' "$(usage_dim "$header_text")"
   local marker state p5 p7 p5reset p7reset line s5 s7 sf kind
   # kind is empty for a Claude row. A Claude account may be labelled "codex"
-  # too, so the next-account mark must not go by label alone.
+  # or "gemini" too, so the next-account mark must not go by label alone.
   while IFS='|' read -r label marker state p5 p7 p5reset p7reset fable kind; do
     [[ -z "$label" ]] && continue
     # An ok row can lack one window (Codex only reports the windows a plan

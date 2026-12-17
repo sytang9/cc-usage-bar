@@ -7,6 +7,7 @@
 # endpoint with a fixed 200, and counts every call so a case can prove a
 # request was (or was not) made. No real credentials, no network.
 set -uo pipefail
+export CCSWITCH_AGY=""  # never run this machine's Antigravity CLI
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
