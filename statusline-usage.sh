@@ -203,7 +203,8 @@ main() {
 
   # Account identity: a SEPARATE file from stdin, read defensively. Never
   # touch .credentials.json / any token — only .oauthAccount from this file.
-  local account_file="$HOME/.claude.json"
+  # Claude Code keeps this file in CLAUDE_CONFIG_DIR when that is set (Orca: one folder per account).
+  local account_file="${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json"
   local email="" org=""
   if [[ -r "$account_file" ]]; then
     local account_json

@@ -25,6 +25,9 @@ fail() {
   FAIL_COUNT=$((FAIL_COUNT + 1))
 }
 
+# A test run inside Orca inherits the account folder of that tab; cases set it explicitly.
+unset CLAUDE_CONFIG_DIR
+
 # make_sandbox: create a fresh temp dir to use as HOME, echo its path
 make_sandbox() {
   mktemp -d "${TMPDIR:-/tmp}/cc-usage-bar-test.XXXXXX"
@@ -399,6 +402,23 @@ case16() {
   rm -rf "$home_dir"
 }
 
+# --- CLAUDE_CONFIG_DIR names the account of this session (Orca, one folder per account) ---
+case_config_dir() {
+  local home_dir
+  home_dir="$(make_sandbox)"
+  mkdir -p "$home_dir/profile"
+  echo '{"oauthAccount":{"emailAddress":"default@example.com"}}' >"$home_dir/.claude.json"
+  cp "$FIXTURES/claude_account.json" "$home_dir/profile/.claude.json"
+
+  OUT="$(HOME="$home_dir" CLAUDE_CONFIG_DIR="$home_dir/profile" bash "$TARGET" <"$FIXTURES/normal.json" 2>&1)"
+  if printf '%s' "$OUT" | grep -q "test-user@example.com" && ! printf '%s' "$OUT" | grep -q "default@example.com"; then
+    pass "the name comes from CLAUDE_CONFIG_DIR when it is set"
+  else
+    fail "CLAUDE_CONFIG_DIR account name: $(printf '%s' "$OUT" | cat -v)"
+  fi
+  rm -rf "$home_dir"
+}
+
 main() {
   if [[ ! -x "$TARGET" ]]; then
     echo "FAIL: target script not found or not executable: $TARGET"
@@ -406,6 +426,7 @@ main() {
   fi
 
   case1
+  case_config_dir
   case2
   case3
   case4

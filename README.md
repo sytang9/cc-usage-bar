@@ -114,7 +114,7 @@ them too (it asks first). `--print-only` shows what it would do.
 Once the statusLine is configured, Claude Code renders two rows above the
 prompt:
 
-- **Row 1** — account identity (`org · email`, from `~/.claude.json`, when
+- **Row 1** — account identity (`org · email`, from `~/.claude.json`, or from `CLAUDE_CONFIG_DIR` when that is set, when
   available) and the active model and effort level.
 - **Row 2** — three capsule meters side by side: `5H` (rolling 5-hour rate
   limit) and `WK` (weekly rate limit), each with a reset countdown (`↻`),
